@@ -339,6 +339,24 @@ class HyMT2Tests(unittest.TestCase):
                              "고객님의 방문을 정말 고마워요.", "en"),
                          "거래해 주셔서 정말 감사해요.")
 
+    def test_bundled_offline_vocabulary_index_is_bounded_and_source_matched(self):
+        self.assertEqual(len(self.mod._BUILTIN_TERMS), 310)
+        self.assertEqual(len(self.mod._TERM_INDEX), 310)
+        find = self.mod._lookup_builtin_terms
+        self.assertEqual(find("Access. Control is important."), [])
+        self.assertEqual(find("The microprocessor is fast."), [])
+        self.assertEqual(find("API endpoint", 0), [])
+        result = find("We use role-based access control and an API endpoint.")
+        self.assertEqual(result[0][0], "role-based access control")
+        self.assertIn("API endpoint", [item[0] for item in result])
+        self.assertNotIn("access control", [item[0] for item in result])
+        hint = self.mod._hym_glossary_hint(
+            "Our API endpoint returns an error code. Check the request header.", "en")
+        self.assertIn("API 엔드포인트", hint)
+        self.assertLessEqual(hint.count(" = "), 3)
+        self.assertNotIn("결제 조건", hint)
+        self.assertEqual(self.mod._hym_glossary_hint("API endpoint", "ja"), "")
+
     def test_glossary_matches_phrases_and_not_ambiguous_words(self):
         hint = self.mod._hym_glossary_hint
         self.assertIn("주문하다", hint("They PLACED another new order.", "en"))
