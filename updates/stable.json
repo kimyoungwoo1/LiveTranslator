@@ -1,15 +1,15 @@
 {
-  "version": "0.6.70",
+  "version": "0.6.71",
   "min_bootstrap": "0.6.0",
-  "notes": "Show replaceable provisional Korean captions for unresolved buffered speech in Hy-MT2 and Argos modes. Coalesce draft revisions, suppress stale in-flight results, and prioritize final queued translations. Only confirmed translations enter TXT history and AI summary; optional drafts run on the existing worker when queues are clear. Preserve offline vocabulary and existing model configuration. Windows syntax and regression steps passed.",
+  "notes": "Use a style-oriented Hy-MT2 prompt for natural polite Korean spoken dialogue, separate questions/replies, preserve speaker actions and source facts, and reference only current-source terminology. Retain legacy prompt for local same-source A/B comparison with elapsed times in advanced settings. Preserve existing models, decoding parameters, offline glossary and provisional caption handling. Windows syntax and regression tests passed.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.70/app_core.py",
-      "git_sha1": "d8d22aa412568e41975e581c8eee74c98f812a8b"
+      "path": "updates/v0.6.71/app_core.py",
+      "git_sha1": "01630a2de9a65f772d954561d3c02eb5ceaef0a2"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.70/streaming_pipeline.py",
-      "git_sha1": "9fc03de8b217a742ef89fc95e906e2dac9830d44"
+      "path": "updates/v0.6.71/streaming_pipeline.py",
+      "git_sha1": "3deff892c87b2c42b9cae09d465a847d6d0e8e2d"
     }
   }
 }
