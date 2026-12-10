@@ -1,15 +1,15 @@
 {
-  "version": "0.6.68",
+  "version": "0.6.69",
   "min_bootstrap": "0.6.0",
-  "notes": "Keep a risk statement and its parallel items together across capture boundaries, and separate a completed innovation clause from the next speaker's agreement.",
+  "notes": "Add 310 independently authored offline bilingual terms across business, meetings, security, networking and cloud/IT, retaining 24 existing glossary patterns. Indexed current-source matching supplies at most three relevant terms to Hy-MT2. Compatible faster-whisper decoders receive at most three previously observed distinctive English technical terms via hotwords; unsupported versions fall back safely. No new dependencies, internet requirement during translation, model retraining or additional settings. Windows syntax and full regression suite passed.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.68/app_core.py",
+      "path": "updates/v0.6.69/app_core.py",
       "git_sha1": "19b225bcd91e86f5d9176a5627c3b7f66a372719"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.68/streaming_pipeline.py",
-      "git_sha1": "20a99b3abba16b9a7b3dc0449118f12c847f1b13"
+      "path": "updates/v0.6.69/streaming_pipeline.py",
+      "git_sha1": "4045ecd5cc431941655af0fa990788a4137e9c1b"
     }
   }
 }
