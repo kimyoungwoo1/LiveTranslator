@@ -629,6 +629,8 @@ class App:
 
         orig_pane, self.original = transcript_pane("원문  /  Speech to text")
         ko_pane, self.translated = transcript_pane("한국어 번역  /  Translation")
+        self.translated.tag_configure("draft_translation", foreground=colors["muted"])
+        self._last_confirmed_overlay = ""
         transcript.add(orig_pane, weight=1)
         transcript.add(ko_pane, weight=1)
         self._last_transcript_height = 0
@@ -926,16 +928,29 @@ class App:
                 self.events.put(("summary_error", str(exc)))
         threading.Thread(target=worker, name="LiveTranslatorSummary", daemon=True).start()
 
+    def _show_translation_preview(self, text):
+        """Replace only the provisional caption, never the confirmed history."""
+        ranges = self.translated.tag_ranges("draft_translation")
+        for index in range(len(ranges) - 2, -1, -2):
+            self.translated.delete(ranges[index], ranges[index + 1])
+        if text:
+            self.translated.insert("end", "[임시] " + text + "\n", ("draft_translation",))
+            self.translated.see("end")
+            self.overlay_text.config(text="[임시] " + text)
+        else:
+            self.overlay_text.config(text=getattr(self, "_last_confirmed_overlay", ""))
+
     def clear_output(self):
         """Clear displayed captions without stopping capture or deleting TXT logs."""
         self.original.delete("1.0", "end")
         self.translated.delete("1.0", "end")
         self.overlay_text.config(text="")
+        self._last_confirmed_overlay = ""
         retained = []
         try:
             while True:
                 event = self.events.get_nowait()
-                if event[0] not in ("original", "result"):
+                if event[0] not in ("original", "result", "preview"):
                     retained.append(event)
         except queue.Empty:
             pass
@@ -1604,6 +1619,8 @@ class App:
                 emit_audio_level=lambda rms, peak: self.events.put(("audio_level", (rms, peak))),
                 emit_original=lambda original: self.events.put(("original", original)),
                 emit_result=lambda original, translated: self.events.put(("result", (original, translated))),
+                emit_preview=(lambda translated: self.events.put(("preview", translated)))
+                if engine in ("hymt", "argos") else None,
                 stop_event=self.stop_signal,
             )
             diagnostics = (
@@ -1751,8 +1768,12 @@ class App:
                     self.last_original_at = time.monotonic()
                     self.original.insert("end", data + "\n")
                     self.original.see("end")
+                elif kind == "preview":
+                    self._show_translation_preview(data)
                 elif kind == "result":
                     original, translated = data
+                    self._show_translation_preview("")
+                    self._last_confirmed_overlay = translated
                     self.translated.insert("end", translated + "\n")
                     self.translated.see("end")
                     self.overlay_text.config(text=translated)
@@ -1766,6 +1787,7 @@ class App:
                     self.summary_running = False
                     self.status.set(f"AI 요약 TXT 생성 실패 · {data[:140]}")
                 elif kind == "ended":
+                    self._show_translation_preview("")
                     if data and self.session_record_path is not None:
                         try:
                             with self.session_record_path.open("a", encoding="utf-8") as handle:
