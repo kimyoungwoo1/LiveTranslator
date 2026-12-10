@@ -28,6 +28,53 @@ class HyMT2Tests(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_backend()
 
+    def test_hym3_uses_official_separate_model_file(self):
+        filename, url, tree = self.mod.hym_model_spec("Hy-MT3")
+        self.assertEqual(filename, "Hy-MT3-1.8B-Q4_K_M.gguf")
+        self.assertIn("huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/", url)
+        self.assertIn("Hy-MT3-1.8B-GGUF/tree/main", tree)
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            exe = folder / "runtime" / "llama-server.exe"
+            exe.parent.mkdir()
+            exe.touch()
+            model = folder / "models" / filename
+            model.parent.mkdir()
+            with model.open("wb") as file:
+                file.truncate(500_000_001)
+            self.assertTrue(self.mod.hym_ready(folder, model_version="Hy-MT3"))
+            self.assertFalse(self.mod.hym_ready(folder))
+        backend = self.mod.HyMT2Backend("unused", model_version="Hy-MT3")
+        self.assertEqual(backend.model_filename, filename)
+
+    def test_hym3_metadata_and_download_use_selected_publisher(self):
+        digest = "e" * 64
+        response = mock.MagicMock()
+        response.headers = {"X-Linked-Etag": digest, "X-Linked-Size": "1350000000"}
+        opener = mock.MagicMock()
+        opener.open.return_value = response
+        with mock.patch.object(self.mod.urlrequest, "build_opener", return_value=opener):
+            self.assertEqual(self.mod._hym_model_metadata("Hy-MT3"), (digest, 1350000000))
+        self.assertIn("Hy-MT3-1.8B-Q4_K_M.gguf", opener.open.call_args.args[0].full_url)
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch.object(self.mod, "_hym_model_metadata", return_value=(digest, 1350000000)), \
+                    mock.patch.object(self.mod, "_hym_download") as download, \
+                    mock.patch.object(self.mod, "find_hym_server", return_value=Path("llama-server.exe")):
+                self.mod.setup_hym(temp, lambda _: None, model_version="Hy-MT3")
+            self.assertEqual(download.call_args.args[1].name, self.mod.HYM3_FILE)
+            self.assertIn("tencent/Hy-MT3", download.call_args.args[0])
+
+    def test_hym3_style_prompt_preserves_source_and_current_terms(self):
+        source = "Could you check the API endpoint?"
+        prompt = self.mod._build_hym3_prompt(source, "en")
+        self.assertTrue(prompt.endswith(source))
+        self.assertIn("translation style must strictly conform", prompt)
+        self.assertIn("API 엔드포인트", prompt)
+        self.assertNotIn("payment terms", prompt)
+        with mock.patch.object(self.mod, "_hym_json", side_effect=OSError("blocked")):
+            with self.assertRaisesRegex(RuntimeError, "Hy-MT3"):
+                self.mod._hym_runtime_asset("Hy-MT3")
+
     def test_model_and_runtime_are_optional(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertFalse(self.mod.hym_ready(temp))
@@ -125,7 +172,7 @@ class HyMT2Tests(unittest.TestCase):
         src = (ROOT / "app_core.py").read_text(encoding="utf-8")
         self.assertIn('text="설치 오류 확인"', src)
         self.assertIn('install_error.log', src)
-        self.assertIn('self.status.set(f"Hy-MT2 설치 실패 · {data[:190]}")', src)
+        self.assertIn('self.status.set(f"{version} 설치 실패 · {data[:190]}")', src)
 
     def test_only_trusted_official_sha256_downloads(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -757,7 +804,7 @@ class HyMT2Tests(unittest.TestCase):
     def test_live_translator_option_and_install_are_explicit(self):
         text = (ROOT / "app_core.py").read_text(encoding="utf-8")
         self.assertIn('value="hymt"', text)
-        self.assertIn('text="Hy-MT2 설치"', text)
+        self.assertIn('text="선택 모델 설치"', text)
         self.assertIn('command=self.install_hymt', text)
         self.assertIn('messagebox.askyesno(', text)
         self.assertIn('HyMT2Backend(', text)
