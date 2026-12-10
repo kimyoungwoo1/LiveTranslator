@@ -1634,6 +1634,77 @@ def _repair_clear_korean_idiom_mistranslations(source, korean, source_lang):
     return fixed
 
 
+def _build_hym_prompt(text, source_lang, profile="style"):
+    """Compare the legacy prompt with a style-oriented Hy-MT2 request.
+
+    Adapt the model card's style and terminology formats for short captions.
+    Keep source last and never send whole previous utterances.
+    https://huggingface.co/tencent/Hy-MT2-1.8B#hy-mt2-translation-task-instruction-examples-chinese-english-comparison
+    """
+    if profile == "legacy":
+        lang = "English" if source_lang == "en" else "Japanese"
+        translation_input = text
+        if source_lang == "en":
+            translation_input = _clarify_english_meaning(_expand_inspection_switch_states(text))
+        # The small CPU model can translate the *previous* phrase instead of
+        # the current phrase when both are supplied. Fail closed on context:
+        # send only the current recognized utterance, never dialogue history.
+        # Style guidance is selected solely from CURRENT text and contains
+        # no previous dialogue or separate passage to translate.
+        meaning = _hym_meaning_guidance(text) if source_lang == "en" else ""
+        references = (
+            "Name the referent of a pronoun or 'before that' only if it is clear "
+            "in this input. Otherwise leave it implicit in natural Korean. "
+            if source_lang == "en" else
+            "Resolve references using nearby sentences in the input and omit unnecessary Korean pronouns. "
+        )
+        guidance = (meaning + _hym_current_text_guidance(text, source_lang)
+                    + _hym_glossary_hint(text, source_lang))
+        return (
+            f"Translate the following {lang} text into natural, polite Korean "
+            "as spoken in a real conversation. Interpret common conversational "
+            "idioms by their meaning. Preserve negation, questions, numbers, "
+            "amounts and proper names. Preserve who will do each action and what "
+            "they will send or receive. "
+            + references +
+            "Do not guess or add missing speech. "
+            + guidance +
+            "Output only the Korean translation without explanation.\n\n" +
+            translation_input[:5000]
+        )
+    if profile != "style":
+        raise ValueError("Unknown Hy-MT2 prompt profile")
+    source = text
+    if source_lang == "en":
+        source = _clarify_english_meaning(_expand_inspection_switch_states(text))
+    # Keep terminology separate from the requested output style, and never
+    # supply another full passage which the small model might translate.
+    glossary = _hym_glossary_hint(text, source_lang)
+    reference = ""
+    if glossary:
+        pairs = glossary.split(": ", 1)[1].removesuffix(". ").split("; ")
+        reference = "Terminology:\n" + "\n".join(
+            pair.replace(" = ", " translates to ", 1) for pair in pairs
+        ) + "\n\n"
+    guidance = _hym_meaning_guidance(text) if source_lang == "en" else ""
+    guidance += _hym_current_text_guidance(text, source_lang)
+    return (
+        reference
+        + "Please translate into Korean. Use this style: "
+        "[natural, polite Korean spoken dialogue; concise live subtitles. "
+        "Use idiomatic Korean rather than English word order. "
+        "Omit unnecessary pronouns such as 당신 and 저는. "
+        "Keep speaker changes and separate questions and replies; "
+        "do not combine different speakers' actions. "
+        "Keep a consistent polite register and express implied subjects only "
+        "when clear from the source. Preserve negation, uncertainty, questions, "
+        "names, numbers and technical terms. Do not guess or add missing speech.]\n"
+        + guidance
+        + "Return only the Korean translation, with no explanation.\n\n"
+        + source[:5000]
+    )
+
+
 class HyMT2Backend:
     """Launch a private local CPU-only llama-server and translate via loopback."""
     def __init__(self, folder, server_path=None):
@@ -1690,43 +1761,14 @@ class HyMT2Backend:
             self.stop()
             raise
 
-    def translate(self, text, source_lang):
+    def translate(self, text, source_lang, *, prompt_profile="style"):
         if not text.strip():
             return ""
         if source_lang not in ("en", "ja"):
             raise RuntimeError("Hy-MT2는 영어 또는 일본어 원문만 번역하도록 설정돼 있습니다.")
         if not self.process or self.process.poll() is not None:
             raise RuntimeError("Hy-MT2 로컬 번역 서버가 종료되었습니다.")
-        lang = "English" if source_lang == "en" else "Japanese"
-        translation_input = text
-        if source_lang == "en":
-            translation_input = _clarify_english_meaning(_expand_inspection_switch_states(text))
-        # The small CPU model can translate the *previous* phrase instead of
-        # the current phrase when both are supplied. Fail closed on context:
-        # send only the current recognized utterance, never dialogue history.
-        # Style guidance is selected solely from CURRENT text and contains
-        # no previous dialogue or separate passage to translate.
-        meaning = _hym_meaning_guidance(text) if source_lang == "en" else ""
-        references = (
-            "Name the referent of a pronoun or 'before that' only if it is clear "
-            "in this input. Otherwise leave it implicit in natural Korean. "
-            if source_lang == "en" else
-            "Resolve references using nearby sentences in the input and omit unnecessary Korean pronouns. "
-        )
-        guidance = (meaning + _hym_current_text_guidance(text, source_lang)
-                    + _hym_glossary_hint(text, source_lang))
-        prompt = (
-            f"Translate the following {lang} text into natural, polite Korean "
-            "as spoken in a real conversation. Interpret common conversational "
-            "idioms by their meaning. Preserve negation, questions, numbers, "
-            "amounts and proper names. Preserve who will do each action and what "
-            "they will send or receive. "
-            + references +
-            "Do not guess or add missing speech. "
-            + guidance +
-            "Output only the Korean translation without explanation.\n\n" +
-            translation_input[:5000]
-        )
+        prompt = _build_hym_prompt(text, source_lang, prompt_profile)
         payload = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": 220, "stream": False,
