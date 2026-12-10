@@ -1364,12 +1364,18 @@ _TERM_MAX_WORDS = max(map(len, _TERM_INDEX))
 def _lookup_builtin_terms(text, limit=3):
     if limit <= 0:
         return []
-    words = _term_tokens(text[:5000])
+    text = text[:5000]
+    tokens = list(_TERM_TOKEN.finditer(text))
+    words = tuple(token.group().casefold() for token in tokens)
     matches = []
     seen = set()
     for i in range(len(words)):
         for size in range(min(_TERM_MAX_WORDS, len(words) - i), 0, -1):
             key = words[i:i + size]
+            # Avoid matching a phrase assembled from two separate sentences.
+            if any(not text[tokens[j].end():tokens[j + 1].start()].isspace()
+                   for j in range(i, i + size - 1)):
+                continue
             if key in _TERM_INDEX and key not in seen:
                 matches.append((size, i, _TERM_INDEX[key]))
                 seen.add(key)
