@@ -818,6 +818,27 @@ class QualityTests(unittest.TestCase):
         self.assertIn("recent_transcript[-140:]", text)
         self.assertIn('recent_transcript = ""', text)
 
+    def test_technical_hotwords_are_observed_bounded_and_language_gated(self):
+        hotwords = self.pipeline.recognition_hotwords
+        self.assertIsNone(hotwords("", "en", True))
+        self.assertIsNone(hotwords("Please schedule a meeting.", "en", True))
+        self.assertEqual(hotwords("Zscaler and SAML, Zscaler, SCIM, Wireshark.", "en", True),
+                         "Zscaler, SAML, SCIM")
+        self.assertIsNone(hotwords("Zscaler", "auto", True))
+        self.assertIsNone(hotwords("Zscaler", "ja", True))
+        self.assertIsNone(hotwords("Zscaler", "en", False))
+        self.assertIsNone(hotwords("notZscaler", "en", True))
+
+    def test_hotwords_are_optional_for_older_whisper_builds(self):
+        class Legacy:
+            def transcribe(self, audio):
+                pass
+        class Current:
+            def transcribe(self, audio, hotwords=None):
+                pass
+        self.assertFalse(self.pipeline._supports_hotwords(Legacy()))
+        self.assertTrue(self.pipeline._supports_hotwords(Current()))
+
     def test_english_quality_priority_uses_audio_overlap_without_reprompting(self):
         prompt = self.pipeline.recognition_prompt
         previous = "A prior utterance."
