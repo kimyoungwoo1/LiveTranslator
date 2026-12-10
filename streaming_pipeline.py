@@ -2011,9 +2011,57 @@ def recognition_prompt(recent_transcript, language, quality_mode, quality_priori
     return recent_transcript[-140:] or None
 
 
+class PendingPreview:
+    """One replaceable draft; final translations always take precedence.
+
+    All callbacks are serialized with revision changes. In-flight drafts
+    cannot publish after the recognizer has superseded or finalized them.
+    """
+    def __init__(self, emit):
+        self.emit = emit
+        self.lock = threading.Lock()
+        self.revision = 0
+        self.latest = None
+        self.claimed = None
+        self.visible = False
+
+    def offer(self, text, language):
+        with self.lock:
+            candidate = (text.strip(), language) if text.strip() else None
+            if candidate == self.latest:
+                return
+            self.revision += 1
+            self.latest = candidate
+
+    def invalidate(self):
+        with self.lock:
+            self.revision += 1
+            self.latest = None
+            if self.visible:
+                self.emit("")
+                self.visible = False
+
+    def claim(self):
+        with self.lock:
+            if self.latest is None or self.claimed == self.revision:
+                return None
+            self.claimed = self.revision
+            return (self.revision, *self.latest)
+
+    def publish(self, revision, result):
+        with self.lock:
+            if revision != self.revision or self.latest is None:
+                return False
+            if result.strip():
+                self.emit(result)
+                self.visible = True
+                return True
+            return False
+
+
 def run_stream(selected, interval_seconds, language, model, translate, emit_status,
                emit_original, emit_result, stop_event, quality_mode=False, emit_audio_level=None,
-               emit_error=None, *, quality_priority=False):
+               emit_error=None, *, quality_priority=False, emit_preview=None):
     pending = queue.Queue(maxsize=6 if quality_mode else 4)
     # Text translation must not stop Whisper from recognizing the next audio block.
     translation_pending = queue.Queue(maxsize=40)
@@ -2028,6 +2076,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     last_recognized_audio_text = ""
     previous_lang = None
     supports_hotwords = _supports_hotwords(model)
+    preview = PendingPreview(emit_preview) if emit_preview is not None and assembler else None
 
     def queue_audio(block, rate, cut_mid_speech):
         item = (time.monotonic(), block, rate, cut_mid_speech)
@@ -2115,6 +2164,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
         """Queue one finished sentence without blocking speech recognition."""
         if abort.is_set() or not text.strip():
             return
+        if preview is not None:
+            preview.invalidate()
         task = (text, source_lang, captured_at, asr_seconds)
         try:
             translation_pending.put_nowait(task)
@@ -2142,6 +2193,21 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 except queue.Empty:
                     if recognition_done.is_set() and translation_pending.empty():
                         break
+                    # Drafts never occupy the final queue. Only work on the
+                    # newest snapshot while recognition and final work are caught up.
+                    if (preview is not None and pending.empty()
+                            and translation_pending.empty() and not stop_event.is_set()):
+                        draft = preview.claim()
+                        if draft is not None:
+                            revision, draft_text, draft_lang = draft
+                            try:
+                                draft_result = (draft_text if draft_lang == "ko"
+                                                else translate(draft_text, draft_lang))
+                                if not abort.is_set() and not stop_event.is_set():
+                                    preview.publish(revision, draft_result)
+                            except Exception:
+                                # A failed optional draft must not end the meeting.
+                                pass
                     continue
                 started = time.monotonic()
                 result = text if source_lang == "ko" else translate(text, source_lang)
@@ -2287,6 +2353,12 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                              if assembled_language == "en" else [assembled_text])
                     for unit in units:
                         deliver(unit, assembled_language, captured_at, asr_seconds)
+                if preview is not None:
+                    # Snapshot only the unresolved tail, never the completed prefix.
+                    if assembler.text and assembler.language in ("en", "ja", "ko"):
+                        preview.offer(assembler.text, assembler.language)
+                    else:
+                        preview.invalidate()
             else:
                 deliver(original, source_lang, captured_at, asr_seconds)
         if assembler and not abort.is_set():
@@ -2301,6 +2373,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
         raise
     finally:
         stop_event.set()
+        if preview is not None:
+            preview.invalidate()
         recognition_done.set()
         thread.join(timeout=2)
         translation_thread.join(timeout=2 if abort.is_set() else None)
