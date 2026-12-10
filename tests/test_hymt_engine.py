@@ -163,6 +163,35 @@ class HyMT2Tests(unittest.TestCase):
         self.assertTrue(body["messages"][0]["content"].endswith("60 days."))
         self.assertFalse(body["stream"])
 
+    def test_style_profile_keeps_source_and_terminology_separate(self):
+        build = self.mod._build_hym_prompt
+        source = "Could you check the API endpoint? Sure, let me take a look."
+        old = build(source, "en", "legacy")
+        new = build(source, "en", "style")
+        self.assertNotEqual(old, new)
+        for prompt in (old, new):
+            self.assertTrue(prompt.endswith(source))
+        self.assertIn("API endpoint translates to API 엔드포인트", new)
+        self.assertIn("Omit unnecessary pronouns", new)
+        self.assertIn("separate questions and replies", new)
+        self.assertIn("consistent polite register", new)
+        self.assertNotIn("API endpoint translates to", build("See you tomorrow.", "en"))
+        self.assertTrue(build("ありがとうございます。", "ja").endswith("ありがとうございます。"))
+        with self.assertRaises(ValueError):
+            build(source, "en", "unknown")
+
+    def test_comparison_runs_same_source_with_both_profiles(self):
+        backend = self.mod.HyMT2Backend("unused")
+        source = "Could you check the logs?"
+        with mock.patch.object(backend, "translate", side_effect=["기존", "개선"]) as translate:
+            results = backend.compare_translation_profiles([(source, "en")])
+        self.assertEqual(translate.call_args_list, [
+            mock.call(source, "en", prompt_profile="legacy"),
+            mock.call(source, "en", prompt_profile="style"),
+        ])
+        self.assertEqual([row["translation"] for row in results], ["기존", "개선"])
+        self.assertTrue(all(row["seconds"] >= 0 for row in results))
+
     def test_translation_prompt_preserves_negation_without_past_speech(self):
         backend = self.mod.HyMT2Backend("unused")
         backend.port = 14811
