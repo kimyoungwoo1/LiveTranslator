@@ -244,6 +244,7 @@ class App:
         self._model_loading_started = None
         self._model_loading_name = None
         self._model_check_busy = False
+        self._translation_compare_busy = False
         self._audio_scan_busy = False
         self._hym_install_busy = False
         self._hym_install_cancel = threading.Event()
@@ -540,6 +541,8 @@ class App:
                    command=self.choose_hymt_server, style="LT.TButton").pack(side="left")
         ttk.Button(tools, text="Google API 키 설정",
                    command=self.configure_google_key, style="LT.TButton").pack(side="right")
+        ttk.Button(tools, text="번역 비교", command=self.compare_translation_profiles,
+                   style="LT.TButton").pack(side="left", padx=(6, 0))
         self.engine_hint_label = ttk.Label(
             engine_card,
             text="Hy-MT2 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
@@ -1367,6 +1370,47 @@ class App:
         seconds = max(5, int(self.seconds.get())) if quality else int(self.seconds.get())
         return model_name, seconds
 
+    def compare_translation_profiles(self):
+        """Compare old/new prompts on the same local model, outside live capture."""
+        if (self.running or self.summary_running or self._hym_install_busy
+                or self._translation_compare_busy):
+            messagebox.showinfo("번역 비교", "번역, 요약 또는 모델 설치를 마친 뒤 실행해 주세요.")
+            return
+        from streaming_pipeline import HyMT2Backend, hym_ready
+        server_path = self.settings.get("hym_server")
+        if not hym_ready(HYM_DIR, server_path):
+            messagebox.showinfo("번역 비교", "먼저 Hy-MT2 모델을 설치해 주세요.")
+            return
+        sample = simpledialog.askstring(
+            "번역 비교", "비교할 영어 또는 일본어 원문을 입력하세요. (최대 500자)",
+            initialvalue="Could you check whether the certificate has expired? Sure, let me take a look.",
+            parent=self.root,
+        )
+        if not sample or not sample.strip():
+            return
+        source = sample.strip()[:500]
+        lang = "ja" if self.language.get() == "ja" else "en"
+        self._translation_compare_busy = True
+        self.status.set("번역 비교 중 · 기존 방식과 개선 방식의 결과 및 시간을 비교합니다.")
+
+        def job():
+            backend = HyMT2Backend(HYM_DIR, server_path=server_path)
+            try:
+                backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
+                results = backend.compare_translation_profiles([(source, lang)])
+                lines = ["원문: " + source]
+                for result in results:
+                    label = "기존" if result["profile"] == "legacy" else "개선"
+                    lines.append(f'{label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
+                report = "\n\n".join(lines)
+            except Exception as exc:
+                report = f"비교 실패: {exc}"
+            finally:
+                backend.stop()
+                self.events.put(("translation_compare_report", report))
+
+        threading.Thread(target=job, name="LiveTranslatorCompare", daemon=True).start()
+
     def diagnose_models(self):
         """Check selected speech and translation models without downloading new ones."""
         if self.running:
@@ -1457,6 +1501,9 @@ class App:
 
     def start(self):
         if self.running:
+            return
+        if getattr(self, "_translation_compare_busy", False):
+            messagebox.showinfo("번역 비교", "비교 작업이 끝난 뒤 번역을 시작해 주세요.")
             return
         if getattr(self, "summary_running", False):
             messagebox.showinfo(
@@ -1725,6 +1772,10 @@ class App:
                     self._model_loading_started = None
                     self._model_loading_name = None
                     self.status.set(f"Whisper {data} 모델 로드 성공 · 오디오 수집 준비 중...")
+                elif kind == "translation_compare_report":
+                    self._translation_compare_busy = False
+                    self.status.set("번역 비교 완료")
+                    messagebox.showinfo("Hy-MT2 번역 비교", data)
                 elif kind == "model_report":
                     self._model_check_busy = False
                     self.status.set("모델 진단 완료 · 결과 팝업을 확인하세요.")
@@ -1833,6 +1884,9 @@ class App:
 
     def close(self):
         """Exit from the dedicated button or title-bar X; stop capture first."""
+        if getattr(self, "_translation_compare_busy", False):
+            messagebox.showinfo("번역 비교", "비교 작업을 마친 뒤 종료해 주세요.")
+            return
         if self.summary_running and not messagebox.askyesno(
             "AI 요약 생성 중",
             "AI 요약을 작성 중입니다. 지금 종료하면 요약 TXT가 미완성일 수 있습니다. 종료할까요?",
