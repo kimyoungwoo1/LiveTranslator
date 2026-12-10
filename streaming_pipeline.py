@@ -1959,6 +1959,45 @@ def should_finalize_audio(sample_count, silence_count, rate, interval_seconds,
                  or sample_count >= int(rate * maximum)))
 
 
+# Only distinctive, observed technical spellings are eligible as ASR hints.
+# Do not bias general conversation or auto-detected languages. The previous
+# full utterance is deliberately not used as a quality-mode prompt.
+_ASR_TECH_TERMS = (
+    "Zscaler", "Wireshark", "SAML", "SCIM", "OAuth", "OpenID Connect",
+    "IPsec", "Kerberos", "LDAP", "WebSocket", "Kubernetes", "Cloudflare",
+    "PowerShell", "PostgreSQL", "SQLite", "VMware", "CTranslate2",
+    "App Connector", "Application Segment", "TLS inspection",
+    "SSL inspection", "DNS resolution", "GRE tunnel", "packet capture",
+    "zero trust network access", "multi-factor authentication",
+)
+_ASR_TECH_PATTERN = re.compile(
+    r"(?<![\w-])(?:" + "|".join(re.escape(term) for term in
+    sorted(_ASR_TECH_TERMS, key=len, reverse=True)) + r")(?![\w-])",
+    re.IGNORECASE,
+)
+_ASR_TECH_CANONICAL = {term.casefold(): term for term in _ASR_TECH_TERMS}
+
+def recognition_hotwords(recent_transcript, language, quality_mode):
+    if language != "en" or not quality_mode:
+        return None
+    selected = []
+    for match in _ASR_TECH_PATTERN.finditer(recent_transcript[-180:]):
+        term = _ASR_TECH_CANONICAL[match.group().casefold()]
+        if term not in selected:
+            selected.append(term)
+        if len(selected) == 3:
+            break
+    return ", ".join(selected) or None
+
+def _supports_hotwords(model):
+    # Older bundled faster-whisper builds may not have this keyword.
+    try:
+        from inspect import signature
+        return "hotwords" in signature(model.transcribe).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def recognition_prompt(recent_transcript, language, quality_mode, quality_priority):
     """Keep quality-priority English decoding independent of prior decoded text."""
     if not quality_mode or language == "auto" or (quality_priority and language == "en"):
@@ -1982,6 +2021,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     recent_transcript = ""
     last_recognized_audio_text = ""
     previous_lang = None
+    supports_hotwords = _supports_hotwords(model)
 
     def queue_audio(block, rate, cut_mid_speech):
         item = (time.monotonic(), block, rate, cut_mid_speech)
@@ -2180,6 +2220,11 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             prompt = recognition_prompt(
                 recent_transcript, language, quality_mode, quality_priority
             )
+            # Keep quality English independent of the previous full sentence.
+            # Only pass a tiny set of already observed technical terms when
+            # the installed decoder exposes the official hotwords argument.
+            hotwords = recognition_hotwords(recent_transcript, language, quality_mode)
+            asr_options = {"hotwords": hotwords} if supports_hotwords and hotwords else {}
             segments, metadata = model.transcribe(
                 audio,
                 language=None if language == "auto" else language,
@@ -2190,6 +2235,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 without_timestamps=True,
                 condition_on_previous_text=False,
                 vad_filter=False,
+                **asr_options,
             )
             source_lang = metadata.language if language == "auto" else language
             raw_original = _join_recognized_segments(segments, source_lang, quality_mode)
