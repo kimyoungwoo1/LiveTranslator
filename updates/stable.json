@@ -1,15 +1,15 @@
 {
-  "version": "0.6.69",
+  "version": "0.6.70",
   "min_bootstrap": "0.6.0",
-  "notes": "Add 310 independently authored offline bilingual terms across business, meetings, security, networking and cloud/IT, retaining 24 existing glossary patterns. Indexed current-source matching supplies at most three relevant terms to Hy-MT2. Compatible faster-whisper decoders receive at most three previously observed distinctive English technical terms via hotwords; unsupported versions fall back safely. No new dependencies, internet requirement during translation, model retraining or additional settings. Windows syntax and full regression suite passed.",
+  "notes": "Show replaceable provisional Korean captions for unresolved buffered speech in Hy-MT2 and Argos modes. Coalesce draft revisions, suppress stale in-flight results, and prioritize final queued translations. Only confirmed translations enter TXT history and AI summary; optional drafts run on the existing worker when queues are clear. Preserve offline vocabulary and existing model configuration. Windows syntax and regression steps passed.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.69/app_core.py",
-      "git_sha1": "19b225bcd91e86f5d9176a5627c3b7f66a372719"
+      "path": "updates/v0.6.70/app_core.py",
+      "git_sha1": "d8d22aa412568e41975e581c8eee74c98f812a8b"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.69/streaming_pipeline.py",
-      "git_sha1": "4045ecd5cc431941655af0fa990788a4137e9c1b"
+      "path": "updates/v0.6.70/streaming_pipeline.py",
+      "git_sha1": "9fc03de8b217a742ef89fc95e906e2dac9830d44"
     }
   }
 }
