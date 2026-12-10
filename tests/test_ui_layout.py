@@ -99,6 +99,30 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('splitter.sashpos(0, height // 2)', resize)
         self.assertIn('splitter.sashpos(0, height // 2)', balance)
 
+    def test_preview_is_replaced_and_only_final_results_are_saved(self):
+        import types
+        method = app_method("_show_translation_preview")
+        module = ast.Module(body=[method], type_ignores=[])
+        namespace = {}
+        exec(compile(module, "<preview>", "exec"), namespace)
+        app = types.SimpleNamespace(translated=mock.Mock(), overlay_text=mock.Mock(),
+                                    _last_confirmed_overlay="확정")
+        app.translated.tag_ranges.return_value = ("2.0", "3.0")
+        namespace["_show_translation_preview"](app, "새 초안")
+        app.translated.delete.assert_called_once_with("2.0", "3.0")
+        app.translated.insert.assert_called_once_with(
+            "end", "[임시] 새 초안\n", ("draft_translation",))
+        app.translated.insert.reset_mock()
+        namespace["_show_translation_preview"](app, "")
+        app.translated.insert.assert_not_called()
+        app.overlay_text.config.assert_called_with(text="확정")
+        consume = ast.get_source_segment(SRC, app_method("consume"))
+        preview_branch = consume.split('elif kind == "preview":', 1)[1].split(
+            'elif kind == "result":', 1)[0]
+        self.assertNotIn("save_transcript", preview_branch)
+        self.assertIn('self._show_translation_preview("")', consume)
+        self.assertIn('self.save_transcript(original, translated)', consume)
+
     def test_both_transcript_boxes_and_overlay_are_preserved(self):
         ui = ast.get_source_segment(SRC, app_method("build_ui"))
         self.assertIn('transcript_pane("원문', ui)
