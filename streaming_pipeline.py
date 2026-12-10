@@ -1791,6 +1791,22 @@ class HyMT2Backend:
         except (KeyError, TypeError, IndexError, ValueError):
             raise RuntimeError("Hy-MT2 응답 형식을 해석할 수 없습니다.") from None
 
+    def compare_translation_profiles(self, samples, stop_event=None):
+        """Run an opt-in local A/B comparison on exactly the same source text."""
+        results = []
+        for source, language in samples:
+            for profile in ("legacy", "style"):
+                if stop_event is not None and stop_event.is_set():
+                    return results
+                started = time.monotonic()
+                translated = self.translate(source, language, prompt_profile=profile)
+                results.append({
+                    "source": source, "language": language, "profile": profile,
+                    "translation": translated,
+                    "seconds": round(time.monotonic() - started, 3),
+                })
+        return results
+
     def summarize_korean(self, text, evidence=""):
         """Summarize one passage with explicit evidence and decision-status rules.
 
