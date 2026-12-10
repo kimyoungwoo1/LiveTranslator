@@ -46,7 +46,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_hymt_is_recommended_first_and_argos_not_mislabeled(self):
         ui = ast.get_source_segment(SRC, app_method("build_ui"))
-        self.assertLess(ui.index('text="Hy-MT2 · 기본 추천'),
+        self.assertLess(ui.index('text="Hy-MT · 오프라인'),
                         ui.index('text="Google Cloud · 온라인'))
         self.assertLess(ui.index('text="Google Cloud · 온라인'),
                         ui.index('text="Argos · 경량 오프라인'))
