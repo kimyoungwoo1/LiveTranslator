@@ -848,6 +848,39 @@ class QualityTests(unittest.TestCase):
         self.assertIsNone(prompt(previous, "auto", True, True))
         self.assertIsNone(prompt(previous, "en", False, True))
 
+    def test_preview_coalesces_revisions_and_rejects_stale_results(self):
+        events = []
+        preview = self.pipeline.PendingPreview(events.append)
+        preview.offer("I need", "en")
+        first = preview.claim()
+        self.assertIsNone(preview.claim())
+        preview.offer("I need an extension", "en")
+        self.assertFalse(preview.publish(first[0], "필요합니다"))
+        latest = preview.claim()
+        self.assertEqual(latest[1], "I need an extension")
+        self.assertTrue(preview.publish(latest[0], "연장이 필요합니다"))
+        preview.offer("I need an extension on the payment terms", "en")
+        next_draft = preview.claim()
+        self.assertTrue(preview.publish(next_draft[0], "결제 기한 연장이 필요합니다"))
+        preview.invalidate()
+        self.assertEqual(events, ["연장이 필요합니다", "결제 기한 연장이 필요합니다", ""])
+        self.assertFalse(preview.publish(next_draft[0], "stale"))
+        self.assertIsNone(preview.claim())
+
+    def test_preview_never_enters_final_translation_queue(self):
+        import ast
+        path = Path(__file__).resolve().parent.parent / "streaming_pipeline.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        stream = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                      and n.name == "run_stream")
+        methods = {n.name: ast.unparse(n) for n in stream.body
+                   if isinstance(n, ast.FunctionDef)}
+        self.assertIn("preview.invalidate()", methods["deliver"])
+        self.assertIn("preview.claim()", methods["translation_worker"])
+        self.assertIn("translation_pending.empty()", methods["translation_worker"])
+        self.assertIn("preview.publish(revision, draft_result)", methods["translation_worker"])
+        self.assertNotIn("emit_result(draft_text", methods["translation_worker"])
+
     def test_translation_runs_in_separate_worker_not_asr_loop(self):
         import ast
         root = Path(__file__).resolve().parent.parent
