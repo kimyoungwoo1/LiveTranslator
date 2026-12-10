@@ -726,6 +726,19 @@ HYM_REPO = "tencent/Hy-MT2-1.8B-GGUF"
 HYM_FILE = "Hy-MT2-1.8B-Q4_K_M.gguf"
 HYM_HF_API = "https://huggingface.co/api/models/" + HYM_REPO + "/tree/main"
 HYM_MODEL_URL = "https://huggingface.co/" + HYM_REPO + "/resolve/main/" + HYM_FILE
+HYM3_REPO = "tencent/Hy-MT3-1.8B-GGUF"
+HYM3_FILE = "Hy-MT3-1.8B-Q4_K_M.gguf"
+
+def hym_model_spec(model_version="Hy-MT2"):
+    if model_version == "Hy-MT2":
+        repo, filename = HYM_REPO, HYM_FILE
+    elif model_version == "Hy-MT3":
+        repo, filename = HYM3_REPO, HYM3_FILE
+    else:
+        raise ValueError("지원하지 않는 Hy-MT 모델")
+    return (filename, "https://huggingface.co/" + repo + "/resolve/main/" + filename,
+            "https://huggingface.co/api/models/" + repo + "/tree/main")
+
 HYM_GH_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 # SHA-256 published in the official GitHub release attestation for b12122.
 # A fixed hash allows verified install when the latest-release API omits a digest.
@@ -812,13 +825,14 @@ def _hym_download(url, dest, expected_hash, max_bytes, progress, cancel=None):
     return dest
 
 
-def _hym_model_metadata():
+def _hym_model_metadata(model_version="Hy-MT2"):
     """Get the publisher's SHA-256 for Xet *and* legacy LFS files.
 
     Xet models may have no 'lfs' field in the Hub tree listing. The Hub
     advertises x-linked-etag/x-linked-size in the first (302) HEAD response.
     Prevent redirects so that CDN headers cannot hide that metadata.
     """
+    filename, model_url, tree_url = hym_model_spec(model_version)
     class StopRedirect(urlrequest.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
@@ -826,7 +840,7 @@ def _hym_model_metadata():
     headers = None
     try:
         opener = urlrequest.build_opener(StopRedirect())
-        req = urlrequest.Request(HYM_MODEL_URL, method="HEAD", headers={
+        req = urlrequest.Request(model_url, method="HEAD", headers={
             "User-Agent": "LiveTranslator-HyMT2/0.6"
         })
         try:
@@ -847,10 +861,10 @@ def _hym_model_metadata():
         pass
 
     # Fallback for older LFS repositories and proxies that strip HEAD headers.
-    entries = _hym_json(HYM_HF_API, timeout=20)
+    entries = _hym_json(tree_url, timeout=20)
     if not isinstance(entries, list):
         raise RuntimeError("공식 모델 파일 목록 응답이 올바르지 않습니다.")
-    entry = next((x for x in entries if x.get("path") == HYM_FILE), None)
+    entry = next((x for x in entries if x.get("path") == filename), None)
     if not entry:
         raise RuntimeError("공식 모델 저장소에서 Q4_K_M 파일을 찾지 못했습니다.")
     lfs = entry.get("lfs") or {}
@@ -866,7 +880,7 @@ def _hym_model_metadata():
     return digest, size
 
 
-def _hym_runtime_asset():
+def _hym_runtime_asset(model_version="Hy-MT2"):
     """Use official GitHub SHA-256, or a pinned, publicly attested CPU release."""
     try:
         release = _hym_json(HYM_GH_API, timeout=12)
@@ -891,6 +905,8 @@ def _hym_runtime_asset():
         pass
     # Never accept an unverified or mismatching binary: use a pinned official
     # release instead, and still verify its bytes before executing anything.
+    if model_version == "Hy-MT3":
+        raise RuntimeError("Hy-MT3용 최신 공식 llama.cpp 실행기의 SHA-256 정보를 확인하지 못했습니다. 네트워크를 확인하거나 최신 공식 실행기를 직접 선택하세요.")
     return HYM_PINNED_WIN_CPU
 
 
@@ -904,30 +920,32 @@ def find_hym_server(folder, custom_path=None):
     return next(runtime.rglob("llama-server.exe"), None) if runtime.is_dir() else None
 
 
-def hym_ready(folder, custom_path=None):
+def hym_ready(folder, custom_path=None, *, model_version="Hy-MT2"):
     folder = Path(folder)
-    model = folder / "models" / HYM_FILE
+    filename, _, _ = hym_model_spec(model_version)
+    model = folder / "models" / filename
     runtime = find_hym_server(folder, custom_path)
     return (runtime is not None and model.is_file()
             and model.stat().st_size > 500_000_000)
 
 
-def setup_hym(folder, progress, custom_path=None, cancel=None):
+def setup_hym(folder, progress, custom_path=None, cancel=None, *, model_version="Hy-MT2"):
     """Explicit install only: official model and official CPU runtime, once."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    model = folder / "models" / HYM_FILE
+    filename, model_url, _ = hym_model_spec(model_version)
+    model = folder / "models" / filename
     if not model.is_file() or model.stat().st_size < 500_000_000:
         progress("공식 Hugging Face 모델 파일 확인 중...")
-        digest, size = _hym_model_metadata()
+        digest, size = _hym_model_metadata(model_version)
         if not 500_000_000 <= size <= 2_500_000_000:
             raise RuntimeError("공식 모델 크기 정보가 올바르지 않습니다.")
-        _hym_download(HYM_MODEL_URL, model, digest, 2_500_000_000, progress, cancel)
+        _hym_download(model_url, model, digest, 2_500_000_000, progress, cancel)
     if find_hym_server(folder, custom_path):
-        progress("Hy-MT2 모델과 llama.cpp 실행기 준비 완료")
+        progress(f"{model_version} 모델과 llama.cpp 실행기 준비 완료")
         return
     progress("공식 llama.cpp CPU 실행기 확인 중...")
-    url, digest, name = _hym_runtime_asset()
+    url, digest, name = _hym_runtime_asset(model_version)
     zip_file = folder / name
     _hym_download(url, zip_file, digest, 350_000_000, progress, cancel)
     runtime = folder / "runtime"
@@ -959,7 +977,7 @@ def setup_hym(folder, progress, custom_path=None, cancel=None):
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
-    progress("Hy-MT2 모델과 공식 llama.cpp CPU 실행기 설치 완료")
+    progress(f"{model_version} 모델과 공식 llama.cpp CPU 실행기 설치 완료")
 
 
 # Shared by every installation through the existing app update package.
@@ -1705,20 +1723,37 @@ def _build_hym_prompt(text, source_lang, profile="style"):
     )
 
 
+def _build_hym3_prompt(text, source_lang):
+    """Hy-MT3 official style instruction, plus bounded current-source terms."""
+    # Model-card style instruction, with no previous utterance in the prompt.
+    glossary = _hym_glossary_hint(text, source_lang)
+    style = ("natural polite Korean conversation; preserve the original meaning, "
+             "speaker roles, questions, negation, names and numbers; no added speech")
+    if glossary:
+        style += "; " + glossary.strip()
+    return (
+        "Please translate the following text into Korean. "
+        "Note that the translation style must strictly conform to [" + style + "]:\n\n"
+        + text[:5000]
+    )
+
+
 class HyMT2Backend:
     """Launch a private local CPU-only llama-server and translate via loopback."""
-    def __init__(self, folder, server_path=None):
+    def __init__(self, folder, server_path=None, *, model_version="Hy-MT2"):
         self.folder = Path(folder)
         self.server_path = server_path
+        self.model_version = model_version
+        self.model_filename, _, _ = hym_model_spec(model_version)
         self.process = None
         self.log = None
         self.port = None
 
     def start(self, stop_event, progress):
-        if not hym_ready(self.folder, self.server_path):
-            raise RuntimeError("Hy-MT2 설치가 필요합니다. 번역 엔진의 'Hy-MT2 설치'를 누르세요.")
+        if not hym_ready(self.folder, self.server_path, model_version=self.model_version):
+            raise RuntimeError(f"{self.model_version} 설치가 필요합니다. 설치 / 고급 설정에서 모델을 설치하세요.")
         exe = find_hym_server(self.folder, self.server_path)
-        model = self.folder / "models" / HYM_FILE
+        model = self.folder / "models" / self.model_filename
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
@@ -1730,7 +1765,7 @@ class HyMT2Backend:
             "--threads", "4", "--ctx-size", "2048",
             "--n-gpu-layers", "0", "--parallel", "1"
         ]
-        progress("Hy-MT2 CPU 번역 모델 로딩 중 · 최초 시작에는 시간이 걸릴 수 있습니다...")
+        progress(f"{self.model_version} CPU 번역 모델 로딩 중 · 최초 시작에는 시간이 걸릴 수 있습니다...")
         try:
             self.process = subprocess.Popen(
                 args, cwd=str(exe.parent), stdout=self.log,
@@ -1741,7 +1776,7 @@ class HyMT2Backend:
             while time.monotonic() < deadline and not stop_event.is_set():
                 if self.process.poll() is not None:
                     raise RuntimeError(
-                        "Hy-MT2 서버가 종료되었습니다. 설치 폴더의 server.log를 확인하세요."
+                        f"{self.model_version} 서버가 종료되었습니다. 공식 최신 llama.cpp와 설치 폴더의 server.log를 확인하세요."
                     )
                 try:
                     with urlrequest.urlopen(
@@ -1749,14 +1784,14 @@ class HyMT2Backend:
                     ) as response:
                         health = json.loads(response.read(4096).decode("utf-8"))
                         if health.get("status") in ("ok", "ready"):
-                            progress("Hy-MT2 로컬 번역 모델 준비 완료")
+                            progress(f"{self.model_version} 로컬 번역 모델 준비 완료")
                             return
                 except (OSError, ValueError):
                     pass
                 time.sleep(0.5)
             if stop_event.is_set():
-                raise RuntimeError("Hy-MT2 시작이 중지되었습니다.")
-            raise RuntimeError("Hy-MT2 모델 시작 시간이 90초를 초과했습니다.")
+                raise RuntimeError(f"{self.model_version} 시작이 중지되었습니다.")
+            raise RuntimeError(f"{self.model_version} 모델 시작 시간이 90초를 초과했습니다.")
         except Exception:
             self.stop()
             raise
@@ -1769,6 +1804,8 @@ class HyMT2Backend:
         if not self.process or self.process.poll() is not None:
             raise RuntimeError("Hy-MT2 로컬 번역 서버가 종료되었습니다.")
         prompt = _build_hym_prompt(text, source_lang, prompt_profile)
+        if self.model_version == "Hy-MT3" and prompt_profile == "style":
+            prompt = _build_hym3_prompt(text, source_lang)
         payload = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": 220, "stream": False,
