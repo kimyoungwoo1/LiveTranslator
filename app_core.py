@@ -38,6 +38,11 @@ SETTINGS = APP_DIR / "settings.json"
 TRANSCRIPTS = APP_DIR / "transcripts"
 TRANSCRIPTS.mkdir(exist_ok=True)
 HYM_DIR = APP_DIR / "hy_mt2"
+HYM3_DIR = APP_DIR / "hy_mt3"
+
+
+def hym_config(settings, version):
+    return (HYM3_DIR, settings.get("hym3_server")) if version == "Hy-MT3" else (HYM_DIR, settings.get("hym_server"))
 
 
 GOOGLE_KEY_FILE = APP_DIR / "google_api_key.dpapi"
@@ -266,6 +271,9 @@ class App:
             self.asr_profile.set("품질 우선")
         self.save_enabled = tk.BooleanVar(value=self.settings.get("save", False))
         self.engine = tk.StringVar(value=self.settings.get("engine", "hymt"))
+        self.hym_model = tk.StringVar(value=self.settings.get("hym_model", "Hy-MT2"))
+        if self.hym_model.get() not in ("Hy-MT2", "Hy-MT3"):
+            self.hym_model.set("Hy-MT2")
         self.overlay_enabled = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="장치를 선택하고 번역을 시작하세요.")
         self.audio_meter = tk.DoubleVar(value=0.0)
@@ -301,7 +309,13 @@ class App:
             "audio_device": self.settings.get("audio_device"),
             "audio_devices_by_mode": self.settings.get("audio_devices_by_mode", {}),
             "hym_server": self.settings.get("hym_server"),
+            "hym3_server": self.settings.get("hym3_server"),
+            "hym_model": self._selected_hym_version(),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _selected_hym_version(self):
+        model = getattr(self, "hym_model", None)
+        return "Hy-MT3" if model is not None and model.get() == "Hy-MT3" else "Hy-MT2"
 
     def remember_selected_device(self, event=None):
         """Save a user-selected or confirmed audio source immediately."""
@@ -499,12 +513,15 @@ class App:
         row.pack(fill="x")
         ttk.Label(row, text="번역 엔진", style="LTCard.TLabel",
                   font=("Malgun Gothic", 11, "bold")).pack(side="left", padx=(0, 20))
-        ttk.Radiobutton(row, text="Hy-MT2 · 기본 추천 · 오프라인", variable=self.engine,
+        ttk.Radiobutton(row, text="Hy-MT · 오프라인", variable=self.engine,
                         value="hymt", style="LTRadio.TRadiobutton").pack(side="left", padx=(0, 16))
         ttk.Radiobutton(row, text="Google Cloud · 온라인", variable=self.engine,
                         value="google", style="LTRadio.TRadiobutton").pack(side="left", padx=(0, 16))
         ttk.Radiobutton(row, text="Argos · 경량 오프라인", variable=self.engine,
                         value="argos", style="LTRadio.TRadiobutton").pack(side="left")
+        self.hym_model_combo = ttk.Combobox(row, values=["Hy-MT2", "Hy-MT3"],
+            textvariable=self.hym_model, state="readonly", width=10, style="LT.TCombobox")
+        self.hym_model_combo.pack(side="left", padx=(12, 0))
         self.engine_tools_visible = False
         self.engine_tools_toggle = ttk.Button(
             engine_card, text="설치 / 고급 설정 펼치기 ▾",
@@ -532,7 +549,7 @@ class App:
         ).pack(side="left")
 
         self.hym_install_btn = ttk.Button(
-            tools, text="Hy-MT2 설치", command=self.install_hymt, style="LT.TButton"
+            tools, text="선택 모델 설치", command=self.install_hymt, style="LT.TButton"
         )
         self.hym_install_btn.pack(side="left", padx=(0, 6))
         ttk.Button(tools, text="설치 오류 확인", command=self.show_hymt_install_error,
@@ -545,7 +562,7 @@ class App:
                    style="LT.TButton").pack(side="left", padx=(6, 0))
         self.engine_hint_label = ttk.Label(
             engine_card,
-            text="Hy-MT2 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
+            text="Hy-MT2 / Hy-MT3 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
                  "Google Cloud는 API 요금 및 외부 텍스트 전송이 발생할 수 있습니다.",
             style="LTCardMuted.TLabel")
 
@@ -744,6 +761,8 @@ class App:
         engine = {"argos": "Argos", "hymt": "Hy-MT2", "google": "Google"}.get(
             self.session_engine, "Unknown"
         )
+        if self.session_engine == "hymt":
+            engine = getattr(self, "session_hym_version", "Hy-MT2")
         lang = self.session_language if self.session_language in ("en", "ja", "ko", "auto") else "auto"
         base_name = f"{started:%Y-%m-%d_%H-%M-%S}_{engine}_{lang}"
         header = (
@@ -866,12 +885,14 @@ class App:
     def _create_ai_summary(self, summary_path, korean_lines, server_path):
         """Run after the last caption has been persisted, without blocking Tk."""
         from streaming_pipeline import HyMT2Backend, hym_ready
-        if not hym_ready(HYM_DIR, server_path):
+        version = getattr(self, "session_hym_version", "Hy-MT2")
+        folder = HYM3_DIR if version == "Hy-MT3" else HYM_DIR
+        if not hym_ready(folder, server_path, model_version=version):
             raise RuntimeError(
-                "로컬 Hy-MT2가 설치되지 않아 AI 요약을 생성할 수 없습니다. "
-                "설치 / 고급 설정에서 Hy-MT2를 설치한 뒤 새 회의를 기록하세요."
+                f"로컬 {version}이 설치되지 않아 AI 요약을 생성할 수 없습니다. "
+                "설치 / 고급 설정에서 모델을 설치한 뒤 새 회의를 기록하세요."
             )
-        backend = HyMT2Backend(HYM_DIR, server_path=server_path)
+        backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
         try:
             backend.start(
                 threading.Event(),
@@ -898,7 +919,7 @@ class App:
             with summary_path.open("w", encoding="utf-8-sig") as handle:
                 handle.write(
                     "LiveTranslator · AI 회의 요약\n"
-                    "요약 엔진: Hy-MT2 (로컬 / 오프라인)\n"
+                    f"요약 엔진: {version} (로컬 / 오프라인)\n"
                     "참고: 음성 인식·번역 오류가 요약에도 반영될 수 있습니다.\n"
                     "주의: 제안·검토·잠정 수락은 최종 계약 확정과 다릅니다.\n"
                     + "=" * 48 + "\n\n" + result + "\n"
@@ -911,7 +932,7 @@ class App:
             return
         summary_path = self.session_summary_path
         lines = list(self.session_ko_lines)
-        server_path = self.settings.get("hym_server")
+        _, server_path = hym_config(self.settings, getattr(self, "session_hym_version", "Hy-MT2"))
         self.summary_running = True
         def worker():
             try:
@@ -1241,8 +1262,8 @@ class App:
             )
 
     def choose_hymt_server(self):
-        if self.running or self._hym_install_busy:
-            messagebox.showinfo("Hy-MT2 실행기", "번역과 설치를 중지한 뒤 실행기를 지정하세요.")
+        if self.running or self._hym_install_busy or self.summary_running or self._translation_compare_busy:
+            messagebox.showinfo("Hy-MT 실행기", "번역과 설치를 중지한 뒤 실행기를 지정하세요.")
             return
         path = filedialog.askopenfilename(
             parent=self.root, title="llama.cpp 실행기 선택 (llama-server.exe)",
@@ -1253,16 +1274,18 @@ class App:
         if Path(path).name.lower() != "llama-server.exe":
             messagebox.showerror("Hy-MT2 실행기", "공식 llama-server.exe를 선택해야 합니다.")
             return
-        self.settings["hym_server"] = path
+        version = self._selected_hym_version()
+        self.settings["hym3_server" if version == "Hy-MT3" else "hym_server"] = path
         self.persist()
-        self.status.set("Hy-MT2 실행기 경로 저장 완료. 모델이 없다면 설치를 진행하세요.")
+        self.status.set(f"{version} 실행기 경로 저장 완료. 모델이 없다면 설치를 진행하세요.")
 
     def show_hymt_install_error(self):
-        file = HYM_DIR / "install_error.log"
+        folder, _ = hym_config(self.settings, self._selected_hym_version())
+        file = folder / "install_error.log"
         if not file.is_file():
             messagebox.showinfo(
                 "Hy-MT2 설치 진단",
-                "저장된 설치 오류가 없습니다. 먼저 'Hy-MT2 설치'를 눌러주세요."
+                "저장된 설치 오류가 없습니다. 먼저 '선택 모델 설치'를 눌러주세요."
             )
             return
         try:
@@ -1275,14 +1298,17 @@ class App:
             messagebox.showerror("Hy-MT2 설치 진단", str(exc))
 
     def install_hymt(self):
-        if self.running:
+        if self.running or self.summary_running or self._translation_compare_busy:
             messagebox.showinfo("Hy-MT2 설치", "번역을 중지한 후 모델을 설치하세요.")
             return
         if self._hym_install_busy:
             return
+        version = self._selected_hym_version()
+        folder, server_path = hym_config(self.settings, version)
+        size = "약 1.35GB" if version == "Hy-MT3" else "약 1.1GB"
         if not messagebox.askyesno(
-            "Hy-MT2 무료 모델 설치",
-            "Hy-MT2 Q4_K_M 모델(약 1.1GB)과 공식 llama.cpp Windows CPU 실행기를 "
+            f"{version} 무료 모델 설치",
+            f"{version} Q4_K_M 모델({size})과 공식 llama.cpp Windows CPU 실행기를 "
             "사용자 PC에 다운로드합니다.\n"
             "외부 서버로 음성을 전송하지 않으며, 처음 설치할 때만 인터넷이 필요합니다.\n\n"
             "지금 다운로드할까요?",
@@ -1291,7 +1317,8 @@ class App:
         self._hym_install_busy = True
         self._hym_install_cancel.clear()
         self.hym_install_btn.config(state="disabled")
-        self.status.set("Hy-MT2 설치를 시작합니다...")
+        self.status.set(f"{version} 설치를 시작합니다...")
+        self._installing_hym_version = version
 
         def install_task():
             stage = ["설치 준비"]
@@ -1301,18 +1328,19 @@ class App:
             try:
                 from streaming_pipeline import setup_hym
                 setup_hym(
-                    HYM_DIR,
+                    folder,
                     progress=on_progress,
-                    custom_path=self.settings.get("hym_server"),
+                    custom_path=server_path,
                     cancel=self._hym_install_cancel,
+                    model_version=version,
                 )
-                (HYM_DIR / "install_error.log").unlink(missing_ok=True)
-                self.events.put(("hym_installed", None))
+                (folder / "install_error.log").unlink(missing_ok=True)
+                self.events.put(("hym_installed", version))
             except Exception as exc:
                 detail = f"{type(exc).__name__}: {exc}"
                 try:
-                    HYM_DIR.mkdir(parents=True, exist_ok=True)
-                    (HYM_DIR / "install_error.log").write_text(
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "install_error.log").write_text(
                         f"단계: {stage[0]}\n오류: {detail}\n"
                         "재시도 시 기존 다운로드 파일은 유지됩니다.\n",
                         encoding="utf-8"
@@ -1377,9 +1405,13 @@ class App:
             messagebox.showinfo("번역 비교", "번역, 요약 또는 모델 설치를 마친 뒤 실행해 주세요.")
             return
         from streaming_pipeline import HyMT2Backend, hym_ready
-        server_path = self.settings.get("hym_server")
-        if not hym_ready(HYM_DIR, server_path):
-            messagebox.showinfo("번역 비교", "먼저 Hy-MT2 모델을 설치해 주세요.")
+        versions = []
+        for version in ("Hy-MT2", "Hy-MT3"):
+            folder, server_path = hym_config(self.settings, version)
+            if hym_ready(folder, server_path, model_version=version):
+                versions.append((version, folder, server_path))
+        if not versions:
+            messagebox.showinfo("번역 비교", "먼저 Hy-MT 모델을 설치해 주세요.")
             return
         sample = simpledialog.askstring(
             "번역 비교", "비교할 영어 또는 일본어 원문을 입력하세요. (최대 500자)",
@@ -1394,20 +1426,24 @@ class App:
         self.status.set("번역 비교 중 · 기존 방식과 개선 방식의 결과 및 시간을 비교합니다.")
 
         def job():
-            backend = HyMT2Backend(HYM_DIR, server_path=server_path)
-            try:
-                backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
-                results = backend.compare_translation_profiles([(source, lang)])
-                lines = ["원문: " + source]
-                for result in results:
-                    label = "기존" if result["profile"] == "legacy" else "개선"
-                    lines.append(f'{label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
-                report = "\n\n".join(lines)
-            except Exception as exc:
-                report = f"비교 실패: {exc}"
-            finally:
-                backend.stop()
-                self.events.put(("translation_compare_report", report))
+            lines = ["원문: " + source]
+            for version, folder, server_path in versions:
+                backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
+                try:
+                    backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
+                    if len(versions) == 1:
+                        for result in backend.compare_translation_profiles([(source, lang)]):
+                            label = "기존" if result["profile"] == "legacy" else "개선"
+                            lines.append(f'{version} {label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
+                    else:
+                        started = time.monotonic()
+                        translation = backend.translate(source, lang)
+                        lines.append(f"{version} ({time.monotonic() - started:.2f}초)\n{translation}")
+                except Exception as exc:
+                    lines.append(f"{version} 비교 실패: {exc}")
+                finally:
+                    backend.stop()
+            self.events.put(("translation_compare_report", "\n\n".join(lines)))
 
         threading.Thread(target=job, name="LiveTranslatorCompare", daemon=True).start()
 
@@ -1426,6 +1462,8 @@ class App:
         model_name, _ = self._recognition_options()
         lang = self.language.get()
         engine = self.engine.get()
+        version = self._selected_hym_version()
+        folder, server_path = hym_config(self.settings, version)
         self.status.set("모델 진단 중 · 새 모델을 다운로드하지 않습니다...")
 
         def job():
@@ -1445,12 +1483,12 @@ class App:
                     )
                 if engine == "hymt":
                     from streaming_pipeline import hym_ready
-                    if hym_ready(HYM_DIR, self.settings.get("hym_server")):
-                        notes.append("Hy-MT2: GGUF 모델과 llama.cpp 실행기 파일 확인됨. "
+                    if hym_ready(folder, server_path, model_version=version):
+                        notes.append(f"{version}: GGUF 모델과 llama.cpp 실행기 파일 확인됨. "
                                      "실제 실행은 번역 시작 시 검증합니다.")
                     else:
-                        notes.append("Hy-MT2: 모델 또는 실행기 미설치 · "
-                                     "'Hy-MT2 설치'를 눌러 설치하세요.")
+                        notes.append(f"{version}: 모델 또는 실행기 미설치 · "
+                                     "'선택 모델 설치'를 눌러 설치하세요.")
                     self.events.put(("model_report", "\n".join(notes)))
                     return
                 if engine == "google":
@@ -1530,21 +1568,23 @@ class App:
             messagebox.showerror("번역 엔진", "번역 엔진을 선택하세요.")
             return
         api_key = None
+        version = self._selected_hym_version()
+        folder, server_path = hym_config(self.settings, version)
         if engine == "hymt":
             if self._hym_install_busy:
                 messagebox.showinfo("Hy-MT2", "모델 설치가 끝나면 번역을 시작하세요.")
                 return
             try:
                 from streaming_pipeline import hym_ready
-                installed = hym_ready(HYM_DIR, self.settings.get("hym_server"))
+                installed = hym_ready(folder, server_path, model_version=version)
             except Exception as exc:
                 messagebox.showerror("Hy-MT2", f"설치 상태 확인 실패: {exc}")
                 return
             if not installed:
                 messagebox.showinfo(
-                    "Hy-MT2 설치 필요",
-                    "Hy-MT2 모델 또는 llama.cpp 실행기가 설치되지 않았습니다. "
-                    "'Hy-MT2 설치'를 눌러 설치한 후 다시 시작하세요.",
+                    f"{version} 설치 필요",
+                    f"{version} 모델 또는 llama.cpp 실행기가 설치되지 않았습니다. "
+                    "'선택 모델 설치'를 눌러 설치한 후 다시 시작하세요.",
                 )
                 return
         if engine == "google":
@@ -1569,6 +1609,7 @@ class App:
         self.session_summary_path = None
         self.session_ko_lines = []
         self.session_engine = engine
+        self.session_hym_version = version
         self.session_language = self.language.get()
         self.stop_signal = threading.Event()
         self.running = True
@@ -1631,7 +1672,8 @@ class App:
             translators = {}
             if engine == "hymt":
                 hy_backend = HyMT2Backend(
-                    HYM_DIR, server_path=self.settings.get("hym_server")
+                    *hym_config(self.settings, getattr(self, "session_hym_version", "Hy-MT2")),
+                    model_version=getattr(self, "session_hym_version", "Hy-MT2")
                 )
                 hy_backend.start(
                     self.stop_signal,
@@ -1735,12 +1777,16 @@ class App:
                 elif kind == "hym_installed":
                     self._hym_install_busy = False
                     self.hym_install_btn.config(state="normal")
-                    self.status.set("Hy-MT2 설치 완료 · Hy-MT2 엔진을 선택하고 번역을 시작하세요.")
-                    messagebox.showinfo("Hy-MT2 설치", "설치 완료. Hy-MT2를 선택하고 번역을 시작할 수 있습니다.")
+                    self.hym_model.set(data)
+                    self.engine.set("hymt")
+                    self.persist()
+                    self.status.set(f"{data} 설치 완료 · 번역을 시작하세요.")
+                    messagebox.showinfo(f"{data} 설치", f"설치 완료. {data}로 번역을 시작할 수 있습니다.")
                 elif kind == "hym_install_error":
                     self._hym_install_busy = False
                     self.hym_install_btn.config(state="normal")
-                    self.status.set(f"Hy-MT2 설치 실패 · {data[:190]}")
+                    version = getattr(self, "_installing_hym_version", "Hy-MT2")
+                    self.status.set(f"{version} 설치 실패 · {data[:190]}")
                     messagebox.showerror(
                         "Hy-MT2 설치 오류",
                         data + "\n\n세부 내용은 '설치 오류 확인'에서 다시 볼 수 있습니다."
