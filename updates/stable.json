@@ -1,15 +1,15 @@
 {
-  "version": "0.6.71",
+  "version": "0.6.72",
   "min_bootstrap": "0.6.0",
-  "notes": "Use a style-oriented Hy-MT2 prompt for natural polite Korean spoken dialogue, separate questions/replies, preserve speaker actions and source facts, and reference only current-source terminology. Retain legacy prompt for local same-source A/B comparison with elapsed times in advanced settings. Preserve existing models, decoding parameters, offline glossary and provisional caption handling. Windows syntax and regression tests passed.",
+  "notes": "Add selectable official Tencent Hy-MT3 1.8B Q4_K_M (approximately 1.35 GB) using a separate model/runtime installation directory and verified SHA-256 downloads. Preserve Hy-MT2 and existing settings, support model-specific prompts, selected-model live translation and summary, and sequential Hy-MT2/Hy-MT3 comparison. CPU-only inference and existing Whisper, glossary and draft captions remain unchanged. Windows syntax and regression tests passed; real model download and inference require on-device verification.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.71/app_core.py",
-      "git_sha1": "01630a2de9a65f772d954561d3c02eb5ceaef0a2"
+      "path": "updates/v0.6.72/app_core.py",
+      "git_sha1": "e8f968c6ab196da68d54219448d78d94658d4f23"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.71/streaming_pipeline.py",
-      "git_sha1": "3deff892c87b2c42b9cae09d465a847d6d0e8e2d"
+      "path": "updates/v0.6.72/streaming_pipeline.py",
+      "git_sha1": "c1e6c631dfc65a4731efe6ca9eea2df8dac9e0e8"
     }
   }
 }
