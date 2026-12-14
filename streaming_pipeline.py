@@ -930,7 +930,28 @@ def find_hym_server(folder, custom_path=None):
         if p.is_file() and p.name.lower() == "llama-server.exe":
             return p
         raise RuntimeError("선택한 llama-server.exe 경로를 찾을 수 없습니다.")
-    runtime = Path(folder) / "runtime"
+    folder = Path(folder)
+    # New installs are extracted directly into a private generation. A marker
+    # is written only after every file has been extracted successfully.
+    # Never expose an incomplete generation as an installed executable.
+    managed = folder / "runtime-versions"
+    if managed.is_dir():
+        for generation in sorted(managed.iterdir(), reverse=True):
+            marker = generation / ".complete"
+            if not generation.is_dir() or generation.is_symlink() or not marker.is_file():
+                continue
+            try:
+                relative = Path(marker.read_text(encoding="utf-8").strip())
+                if (relative.is_absolute() or relative.drive or ".." in relative.parts
+                        or relative.name.lower() != "llama-server.exe"):
+                    continue
+                candidate = generation / relative
+                if candidate.is_file() and candidate.resolve().is_relative_to(generation.resolve()):
+                    return candidate
+            except (OSError, ValueError):
+                continue
+    # Existing installations from earlier versions remain usable.
+    runtime = folder / "runtime"
     return next(runtime.rglob("llama-server.exe"), None) if runtime.is_dir() else None
 
 
@@ -962,8 +983,14 @@ def setup_hym(folder, progress, custom_path=None, cancel=None, *, model_version=
     url, digest, name = _hym_runtime_asset(model_version)
     zip_file = folder / name
     _hym_download(url, zip_file, digest, 350_000_000, progress, cancel)
-    runtime = folder / "runtime"
-    staging = Path(tempfile.mkdtemp(prefix="runtime-stage-", dir=folder))
+    progress("검증된 실행기 압축을 해제하는 중...")
+    # Windows security scanners may hold newly extracted executable files
+    # open, preventing directory rename even when extraction succeeded.
+    # Use a fresh final directory instead; no rename/delete of a live runtime.
+    managed = folder / "runtime-versions"
+    managed.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix="runtime-", dir=managed))
+    completed = False
     try:
         with zipfile.ZipFile(zip_file) as archive:
             items = archive.infolist()
@@ -971,10 +998,14 @@ def setup_hym(folder, progress, custom_path=None, cancel=None, *, model_version=
                 raise RuntimeError("실행기 압축파일에 허용되지 않은 데이터가 포함돼 있습니다.")
             for item in items:
                 path = Path(item.filename.replace("\\", "/"))
-                if (path.is_absolute() or ".." in path.parts or
+                if (path.is_absolute() or path.drive or ".." in path.parts
+                        or any(":" in part for part in path.parts)
+                        or path == Path(".complete") or
                         item.file_size > 250_000_000 or
                         (item.external_attr >> 16) & 0o170000 == 0o120000):
                     raise RuntimeError("안전하지 않은 ZIP 항목을 차단했습니다.")
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("사용자가 설치를 중단했습니다.")
                 target = staging / path
                 if item.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
@@ -982,14 +1013,22 @@ def setup_hym(folder, progress, custom_path=None, cancel=None, *, model_version=
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(item) as source, target.open("wb") as output:
                         shutil.copyfileobj(source, output, length=2 * 1024 * 1024)
-        if not next(staging.rglob("llama-server.exe"), None):
-            raise RuntimeError("실행기 ZIP에서 llama-server.exe를 찾을 수 없습니다.")
-        if runtime.exists():
-            shutil.rmtree(runtime)
-        os.replace(staging, runtime)
-        zip_file.unlink(missing_ok=True)
+        servers = list(staging.rglob("llama-server.exe"))
+        if len(servers) != 1 or not servers[0].is_file():
+            raise RuntimeError("실행기 ZIP에서 단일 llama-server.exe를 찾지 못했습니다.")
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("사용자가 설치를 중단했습니다.")
+        (staging / ".complete").write_text(
+            servers[0].relative_to(staging).as_posix(), encoding="utf-8"
+        )
+        completed = True
+        # An antivirus lock on the ZIP is not an installation failure.
+        try:
+            zip_file.unlink(missing_ok=True)
+        except OSError:
+            pass
     finally:
-        if staging.exists():
+        if not completed and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     progress(f"{model_version} 모델과 공식 llama.cpp CPU 실행기 설치 완료")
 
