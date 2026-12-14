@@ -99,6 +99,59 @@ class HyMT2Tests(unittest.TestCase):
             metadata.assert_not_called()
             download.assert_not_called()
 
+    def test_runtime_install_does_not_rename_directory(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            model = folder / "models" / self.mod.HYM3_FILE
+            model.parent.mkdir()
+            with model.open("wb") as handle:
+                handle.truncate(500_000_001)
+            archive = folder / self.mod.HYM3_PINNED_WIN_CPU[2]
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("bin/llama-server.exe", b"test executable")
+                output.writestr("bin/ggml.dll", b"test library")
+            with mock.patch.object(self.mod, "_hym_download", return_value=archive) as download, \
+                    mock.patch.object(self.mod.os, "replace", side_effect=PermissionError("WinError 5")) as rename:
+                self.mod.setup_hym(folder, lambda _: None, model_version="Hy-MT3")
+            rename.assert_not_called()
+            download.assert_called_once()
+            server = self.mod.find_hym_server(folder)
+            self.assertIsNotNone(server)
+            self.assertEqual(server.read_bytes(), b"test executable")
+            self.assertEqual((server.parent / "ggml.dll").read_bytes(), b"test library")
+            self.assertTrue(self.mod.hym_ready(folder, model_version="Hy-MT3"))
+
+    def test_runtime_partial_generation_never_counts_as_installed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            partial = folder / "runtime-versions" / "runtime-partial"
+            partial.mkdir(parents=True)
+            (partial / "llama-server.exe").touch()
+            self.assertIsNone(self.mod.find_hym_server(folder))
+            (partial / ".complete").write_text("../llama-server.exe", encoding="utf-8")
+            self.assertIsNone(self.mod.find_hym_server(folder))
+            (partial / ".complete").write_text("llama-server.exe", encoding="utf-8")
+            self.assertEqual(self.mod.find_hym_server(folder), partial / "llama-server.exe")
+
+    def test_runtime_extraction_failure_preserves_archive_and_hides_partial(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            model = folder / "models" / self.mod.HYM3_FILE
+            model.parent.mkdir()
+            with model.open("wb") as handle:
+                handle.truncate(500_000_001)
+            archive = folder / self.mod.HYM3_PINNED_WIN_CPU[2]
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("llama-server.exe", b"test")
+                output.writestr("../unsafe.dll", b"test")
+            with mock.patch.object(self.mod, "_hym_download", return_value=archive):
+                with self.assertRaises(RuntimeError):
+                    self.mod.setup_hym(folder, lambda _: None, model_version="Hy-MT3")
+            self.assertTrue(archive.is_file())
+            self.assertIsNone(self.mod.find_hym_server(folder))
+
     def test_model_and_runtime_are_optional(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertFalse(self.mod.hym_ready(temp))
