@@ -750,6 +750,18 @@ HYM_PINNED_WIN_CPU = (
 )
 
 
+# Official Windows x64 CPU release asset metadata, verified 2026-12-14.
+# https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/864132802
+# Hy-MT3 requires a newer runtime than the legacy Hy-MT2 fallback.
+# /releases/latest may point to a release without any Windows binaries.
+HYM3_PINNED_WIN_CPU = (
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13171/"
+    "llama-b13171-bin-win-cpu-x64.zip",
+    "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
+    "llama-b13171-bin-win-cpu-x64.zip",
+)
+
+
 def _hym_json(url, timeout=20):
     request = urlrequest.Request(url, headers={
         "User-Agent": "LiveTranslator-HyMT2/0.6",
@@ -881,7 +893,11 @@ def _hym_model_metadata(model_version="Hy-MT2"):
 
 
 def _hym_runtime_asset(model_version="Hy-MT2"):
-    """Use official GitHub SHA-256, or a pinned, publicly attested CPU release."""
+    """Use a verified official release, pinned for the newer Hy-MT3 model."""
+    if model_version == "Hy-MT3":
+        # Avoid selecting an older/incomplete release through /latest.
+        # The downloader still verifies the archive against this digest.
+        return HYM3_PINNED_WIN_CPU
     try:
         release = _hym_json(HYM_GH_API, timeout=12)
         assets = release.get("assets") or []
@@ -905,8 +921,6 @@ def _hym_runtime_asset(model_version="Hy-MT2"):
         pass
     # Never accept an unverified or mismatching binary: use a pinned official
     # release instead, and still verify its bytes before executing anything.
-    if model_version == "Hy-MT3":
-        raise RuntimeError("Hy-MT3용 최신 공식 llama.cpp 실행기의 SHA-256 정보를 확인하지 못했습니다. 네트워크를 확인하거나 최신 공식 실행기를 직접 선택하세요.")
     return HYM_PINNED_WIN_CPU
 
 
