@@ -1291,7 +1291,7 @@ class App:
         try:
             contents = file.read_text(encoding="utf-8")[-3500:]
             messagebox.showerror(
-                "Hy-MT2 설치 오류 상세",
+                f"{self._selected_hym_version()} 설치 오류 상세",
                 contents + "\n\n오류 기록 위치: " + str(file)
             )
         except OSError as exc:
@@ -1788,7 +1788,7 @@ class App:
                     version = getattr(self, "_installing_hym_version", "Hy-MT2")
                     self.status.set(f"{version} 설치 실패 · {data[:190]}")
                     messagebox.showerror(
-                        "Hy-MT2 설치 오류",
+                        f"{version} 설치 오류",
                         data + "\n\n세부 내용은 '설치 오류 확인'에서 다시 볼 수 있습니다."
                     )
                 elif kind == "scan_completed":
