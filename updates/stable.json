@@ -1,15 +1,15 @@
 {
-  "version": "0.6.72",
+  "version": "0.6.73",
   "min_bootstrap": "0.6.0",
-  "notes": "Add selectable official Tencent Hy-MT3 1.8B Q4_K_M (approximately 1.35 GB) using a separate model/runtime installation directory and verified SHA-256 downloads. Preserve Hy-MT2 and existing settings, support model-specific prompts, selected-model live translation and summary, and sequential Hy-MT2/Hy-MT3 comparison. CPU-only inference and existing Whisper, glossary and draft captions remain unchanged. Windows syntax and regression tests passed; real model download and inference require on-device verification.",
+  "notes": "Fix Hy-MT3 runtime installation when the GitHub latest-release endpoint returns no Windows CPU binaries. Use official b13171 Windows x64 CPU ZIP with a pinned publisher SHA-256; keep Hy-MT2 unchanged and reuse previously downloaded Hy-MT3 models. Correct installation error dialog labels. Windows syntax and regression tests passed; on-device download and inference still require verification.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.72/app_core.py",
-      "git_sha1": "e8f968c6ab196da68d54219448d78d94658d4f23"
+      "path": "updates/v0.6.73/app_core.py",
+      "git_sha1": "46c986611e8e8a76a0dedefc57fa3040ffe66939"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.72/streaming_pipeline.py",
-      "git_sha1": "c1e6c631dfc65a4731efe6ca9eea2df8dac9e0e8"
+      "path": "updates/v0.6.73/streaming_pipeline.py",
+      "git_sha1": "fc11ef35435d221d4fee29e00fc79f7b0248dc16"
     }
   }
 }
