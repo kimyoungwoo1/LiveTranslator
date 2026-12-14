@@ -1,15 +1,15 @@
 {
-  "version": "0.6.73",
+  "version": "0.6.74",
   "min_bootstrap": "0.6.0",
-  "notes": "Fix Hy-MT3 runtime installation when the GitHub latest-release endpoint returns no Windows CPU binaries. Use official b13171 Windows x64 CPU ZIP with a pinned publisher SHA-256; keep Hy-MT2 unchanged and reuse previously downloaded Hy-MT3 models. Correct installation error dialog labels. Windows syntax and regression tests passed; on-device download and inference still require verification.",
+  "notes": "Fix Windows WinError 5 when renaming freshly extracted llama.cpp runtime directories. Extract the SHA-256 verified archive directly into a new runtime generation and mark it complete only after successful extraction. Ignore incomplete generations; preserve existing models and legacy runtimes; reuse verified downloaded archives on retry. Windows syntax and regression tests passed, including simulated denied directory rename and incomplete extraction. Actual installation and model inference require on-device verification.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.73/app_core.py",
+      "path": "updates/v0.6.74/app_core.py",
       "git_sha1": "46c986611e8e8a76a0dedefc57fa3040ffe66939"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.73/streaming_pipeline.py",
-      "git_sha1": "fc11ef35435d221d4fee29e00fc79f7b0248dc16"
+      "path": "updates/v0.6.74/streaming_pipeline.py",
+      "git_sha1": "862c9087c93fcc6b9e0c2a3269cb6045f54f055f"
     }
   }
 }
