@@ -71,9 +71,33 @@ class HyMT2Tests(unittest.TestCase):
         self.assertIn("translation style must strictly conform", prompt)
         self.assertIn("API 엔드포인트", prompt)
         self.assertNotIn("payment terms", prompt)
-        with mock.patch.object(self.mod, "_hym_json", side_effect=OSError("blocked")):
-            with self.assertRaisesRegex(RuntimeError, "Hy-MT3"):
-                self.mod._hym_runtime_asset("Hy-MT3")
+        with mock.patch.object(self.mod, "_hym_json", side_effect=OSError("blocked")) as query:
+            self.assertEqual(self.mod._hym_runtime_asset("Hy-MT3"), self.mod.HYM3_PINNED_WIN_CPU)
+            query.assert_not_called()
+
+    def test_hym3_installer_ignores_latest_release_without_cpu_assets(self):
+        with mock.patch.object(self.mod, "_hym_json",
+                               return_value={"tag_name": "v1.1.1", "assets": []}) as query:
+            url, digest, name = self.mod._hym_runtime_asset("Hy-MT3")
+        query.assert_not_called()
+        self.assertEqual(name, "llama-b13171-bin-win-cpu-x64.zip")
+        self.assertEqual(url, "https://github.com/ggml-org/llama.cpp/releases/download/b13171/" + name)
+        self.assertEqual(digest, "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef")
+        self.assertNotEqual(self.mod.HYM3_PINNED_WIN_CPU, self.mod.HYM_PINNED_WIN_CPU)
+
+    def test_hym3_installer_reuses_previously_downloaded_model(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            model = folder / "models" / self.mod.HYM3_FILE
+            model.parent.mkdir()
+            with model.open("wb") as file:
+                file.truncate(500_000_001)
+            with mock.patch.object(self.mod, "_hym_model_metadata") as metadata, \
+                    mock.patch.object(self.mod, "_hym_download") as download, \
+                    mock.patch.object(self.mod, "find_hym_server", return_value=Path("llama-server.exe")):
+                self.mod.setup_hym(folder, lambda _: None, model_version="Hy-MT3")
+            metadata.assert_not_called()
+            download.assert_not_called()
 
     def test_model_and_runtime_are_optional(self):
         with tempfile.TemporaryDirectory() as temp:
