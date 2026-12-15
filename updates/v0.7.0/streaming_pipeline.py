@@ -2586,6 +2586,32 @@ def should_finalize_timed_audio(count, quiet, rate, seconds):
     )
 
 
+def decode_local_audio(source, max_seconds=900):
+    """Decode a bounded local media file with PyAV; compatible with older AV."""
+    import av
+    parts = []
+    count = 0
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    def collect(frames):
+        nonlocal count
+        for frame in frames:
+            part = frame.to_ndarray().reshape(-1)
+            count += part.size
+            if count > max_seconds * 16000:
+                raise ValueError("녹음 길이 제한을 초과했습니다.")
+            parts.append(part.copy())
+    # Do not use metadata_errors: some installed PyAV versions do not expose it.
+    with av.open(source, mode="r") as container:
+        if not container.streams.audio:
+            raise ValueError("파일에 오디오 트랙이 없습니다.")
+        for frame in container.decode(audio=0):
+            collect(resampler.resample(frame))
+        collect(resampler.resample(None))
+    if not parts:
+        raise ValueError("파일에서 음성을 읽지 못했습니다.")
+    return np.concatenate(parts).astype(np.float32) / 32768.0
+
+
 def iter_replay_windows(audio, seconds, timed):
     """Same capture window and overlap policy, using a local 16 kHz recording."""
     tail = np.empty(0, dtype=np.float32)
@@ -2640,7 +2666,8 @@ def replay_recognition(audio, model, seconds, *, timed, progress=lambda _: None,
         if float(np.sqrt(np.mean(block * block))) < 0.0005:
             if timed:
                 output.extend(item[0] for item in assembler.add_words(timeline.flush(), final=True))
-                timeline.reset()
+                timeline.pending = []
+                timeline.last_end = end
             else:
                 item = assembler.flush()
                 if item:
