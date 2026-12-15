@@ -1,15 +1,15 @@
 {
-  "version": "0.6.74",
+  "version": "0.6.75",
   "min_bootstrap": "0.6.0",
-  "notes": "Fix Windows WinError 5 when renaming freshly extracted llama.cpp runtime directories. Extract the SHA-256 verified archive directly into a new runtime generation and mark it complete only after successful extraction. Ignore incomplete generations; preserve existing models and legacy runtimes; reuse verified downloaded archives on retry. Windows syntax and regression tests passed, including simulated denied directory rename and incomplete extraction. Actual installation and model inference require on-device verification.",
+  "notes": "Improve English overlapping boundary cleanup and observed clipped-word completion; split clear question/reply boundaries for Hy-MT3. Separate terminology references from translation style, compare previous/basic/improved prompts, and pass only bounded recent domain labels without previous utterances. Optional final retranslation on flagged short outputs when the queue is clear, with conservative numeric, polarity and identifier guards. Add optional Whisper Medium without changing automatic Small/Base defaults. Windows syntax and full regression tests passed; actual translation quality and latency require on-device testing.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.74/app_core.py",
-      "git_sha1": "46c986611e8e8a76a0dedefc57fa3040ffe66939"
+      "path": "updates/v0.6.75/app_core.py",
+      "git_sha1": "599bd1e9b7b9c342d52de590cbea05540b37f4b9"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.74/streaming_pipeline.py",
-      "git_sha1": "862c9087c93fcc6b9e0c2a3269cb6045f54f055f"
+      "path": "updates/v0.6.75/streaming_pipeline.py",
+      "git_sha1": "74d2b90f0e1951baa1332c7cabb06f243c22691d"
     }
   }
 }
