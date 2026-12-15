@@ -64,7 +64,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('self.settings.get("asr_mode", "auto")', init)
         self.assertIn('음성 인식 · 자동 최적화', ui)
         self.assertIn('asr_row = ttk.Frame(tools', ui)
-        self.assertIn('values=["auto", "base", "small", "tiny"]', ui)
+        self.assertIn('values=["auto", "base", "small", "tiny", "medium"]', ui)
         self.assertNotIn('text="Whisper 모델"', ui)
         self.assertNotIn('text="인식 간격"', ui)
         self.assertIn('self._recognition_options()', start)
