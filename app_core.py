@@ -263,7 +263,7 @@ class App:
         self.language = tk.StringVar(value=self.settings.get("language", "en"))
         # v0.6.37 migrates manual ASR selection to automatic, with an optional override.
         self.model = tk.StringVar(value=self.settings.get("asr_mode", "auto"))
-        if self.model.get() not in ("auto", "base", "small", "tiny"):
+        if self.model.get() not in ("auto", "base", "small", "tiny", "medium"):
             self.model.set("auto")
         self.seconds = tk.StringVar(value=str(self.settings.get("seconds", 3)))
         self.asr_profile = tk.StringVar(value=self.settings.get("asr_profile", "품질 우선"))
@@ -533,7 +533,7 @@ class App:
         asr_row.pack(fill="x", pady=(7, 6))
         ttk.Label(asr_row, text="음성 인식 (고급)", style="LTCardMuted.TLabel").pack(side="left", padx=(0, 12))
         ttk.Combobox(
-            asr_row, values=["auto", "base", "small", "tiny"], state="readonly",
+            asr_row, values=["auto", "base", "small", "tiny", "medium"], state="readonly",
             textvariable=self.model, width=10, style="LT.TCombobox"
         ).pack(side="left", padx=(0, 12))
         ttk.Label(asr_row, text="자막 간격", style="LTCardMuted.TLabel"
@@ -1383,7 +1383,7 @@ class App:
         Live throughput already controls decoding effort from the audio backlog;
         switching model weights mid-conversation would stall subtitles.
         """
-        return requested if requested in ("tiny", "base", "small") else "base"
+        return requested if requested in ("tiny", "base", "small", "medium") else "base"
 
     def _recognition_options(self):
         """Resolve once per session; never change model weights mid-capture.
@@ -1431,9 +1431,9 @@ class App:
                 backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
                 try:
                     backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
-                    if len(versions) == 1:
+                    if version == "Hy-MT3" or len(versions) == 1:
                         for result in backend.compare_translation_profiles([(source, lang)]):
-                            label = "기존" if result["profile"] == "legacy" else "개선"
+                            label = {"legacy": "기존", "previous": "v0.6.74", "basic": "기본", "style": "개선"}.get(result["profile"], result["profile"])
                             lines.append(f'{version} {label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
                     else:
                         started = time.monotonic()
@@ -1699,6 +1699,10 @@ class App:
                 language=language,
                 model=self._cached_model,
                 translate=translate_cached,
+                translate_final=hy_backend.translate_final if hy_backend is not None and
+                    getattr(self, "session_hym_version", "Hy-MT2") == "Hy-MT3" else None,
+                split_dialogue=hy_backend is not None and
+                    getattr(self, "session_hym_version", "Hy-MT2") == "Hy-MT3",
                 quality_mode=(engine in ("argos", "hymt")),
                 quality_priority=quality_priority,
                 emit_status=lambda status: self.events.put(
