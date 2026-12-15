@@ -1,15 +1,15 @@
 {
-  "version": "0.6.75",
+  "version": "0.7.0",
   "min_bootstrap": "0.6.0",
-  "notes": "Improve English overlapping boundary cleanup and observed clipped-word completion; split clear question/reply boundaries for Hy-MT3. Separate terminology references from translation style, compare previous/basic/improved prompts, and pass only bounded recent domain labels without previous utterances. Optional final retranslation on flagged short outputs when the queue is clear, with conservative numeric, polarity and identifier guards. Add optional Whisper Medium without changing automatic Small/Base defaults. Windows syntax and full regression tests passed; actual translation quality and latency require on-device testing.",
+  "notes": "Rework English quality-priority speech capture with sample-clock timestamps, 2-second audio overlap, held uncommitted tail, acoustic-time reconciliation, bounded sentence assembly and optional confidence-ranked retry. Preserve legacy real-time and Japanese paths, installed models and settings. Reduce MT3 prompt rewriting, use confirmed preceding utterance only for guarded optional review. Add local audio-file quality replay with optional reference WER, compute RTF and sequential comparison of installed Hy-MT2/3. Windows regression passed; public 63.45-second speech replay on CPU Whisper Small: legacy WER 12.58%, 13.03s compute; new WER 11.92%, 17.66s compute. This is read-speech ASR, not real meeting quality or concurrent latency. LFM2/QuickMT remain independent benchmark candidates.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.6.75/app_core.py",
-      "git_sha1": "599bd1e9b7b9c342d52de590cbea05540b37f4b9"
+      "path": "updates/v0.7.0/app_core.py",
+      "git_sha1": "7694de11b0e084a5668441d0cfe9f95b0b2d729a"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.6.75/streaming_pipeline.py",
-      "git_sha1": "74d2b90f0e1951baa1332c7cabb06f243c22691d"
+      "path": "updates/v0.7.0/streaming_pipeline.py",
+      "git_sha1": "43e43380da2b8888a2e06fcb912bd0e86098977d"
     }
   }
 }
