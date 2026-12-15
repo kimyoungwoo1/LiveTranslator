@@ -1498,10 +1498,9 @@ class App:
         def job():
             try:
                 from faster_whisper import WhisperModel
-                from faster_whisper.audio import decode_audio
-                from streaming_pipeline import (replay_recognition, HyMT2Backend, hym_ready,
+                from streaming_pipeline import (decode_local_audio, replay_recognition, HyMT2Backend, hym_ready,
                     split_dialogue_units, _split_long_english_batch)
-                audio = decode_audio(str(source), sampling_rate=16000)
+                audio = decode_local_audio(str(source), max_seconds=900)
                 if not 0 < len(audio) <= 15 * 60 * 16000:
                     raise ValueError("녹음 길이는 최대 15분입니다.")
                 local_model = APP_DIR / "models" / model_name
