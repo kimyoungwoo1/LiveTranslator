@@ -560,6 +560,8 @@ class App:
                    command=self.configure_google_key, style="LT.TButton").pack(side="right")
         ttk.Button(tools, text="번역 비교", command=self.compare_translation_profiles,
                    style="LT.TButton").pack(side="left", padx=(6, 0))
+        ttk.Button(tools, text="음성 품질 검사", command=self.run_audio_quality_check,
+                   style="LT.TButton").pack(side="left", padx=(6, 0))
         self.engine_hint_label = ttk.Label(
             engine_card,
             text="Hy-MT2 / Hy-MT3 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
@@ -1447,6 +1449,133 @@ class App:
 
         threading.Thread(target=job, name="LiveTranslatorCompare", daemon=True).start()
 
+    def run_audio_quality_check(self):
+        """Replay local media through both ASR paths, then compare installed Hy models."""
+        if (self.running or self.summary_running or self._hym_install_busy
+                or self._translation_compare_busy or self._model_check_busy):
+            messagebox.showinfo("음성 품질 검사", "번역, 요약 또는 설치 작업을 마친 뒤 실행해 주세요.")
+            return
+        if self.language.get() != "en":
+            messagebox.showinfo("음성 품질 검사", "현재 시간 기반 음성 검사는 영어 원본을 지원합니다.")
+            return
+        source = filedialog.askopenfilename(parent=self.root, title="검사할 로컬 영어 녹음 파일",
+            filetypes=[("음성 및 영상", "*.wav *.mp3 *.m4a *.ogg *.flac *.mp4 *.webm"), ("모든 파일", "*.*")])
+        if not source:
+            return
+        source = Path(source)
+        try:
+            if source.stat().st_size > 100_000_000:
+                raise ValueError("100MB 이하, 최대 15분의 녹음 파일을 선택하세요.")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("음성 품질 검사", str(exc))
+            return
+        ref_path = filedialog.askopenfilename(parent=self.root,
+            title="선택: 동일 녹음의 영어 정답 대본 TXT (없으면 취소)",
+            filetypes=[("텍스트 파일", "*.txt")])
+        try:
+            reference = ""
+            if ref_path:
+                ref = Path(ref_path)
+                if ref.stat().st_size > 150_000:
+                    raise ValueError("정답 대본은 150KB 이하 TXT 파일을 선택하세요.")
+                reference = ref.read_text(encoding="utf-8-sig")
+                if len(reference.split()) > 4000:
+                    raise ValueError("정답 대본은 4,000단어 이하로 제한합니다.")
+        except (OSError, ValueError, UnicodeError) as exc:
+            messagebox.showerror("음성 품질 검사", str(exc))
+            return
+        model_name, seconds = self._recognition_options()
+        settings = dict(self.settings)
+        if not messagebox.askyesno("음성 품질 검사",
+                f"Whisper {model_name}으로 동일 파일의 기존/신규 인식 경로를 비교합니다.\n"
+                "설치된 Hy-MT2/Hy-MT3 모델로 신규 원문을 번역해 결과와 시간을 기록할까요?\n"
+                "녹음과 결과는 PC에만 저장됩니다. 선택한 Whisper 모델이 없다면 최초 다운로드가 필요합니다.\n"
+                "실시간 장치/동시 부하 검사가 아닌 순차 오프라인 검사입니다."):
+            return
+        self._translation_compare_busy = True
+        self.status.set("음성 품질 검사 준비 중...")
+
+        def job():
+            try:
+                from faster_whisper import WhisperModel
+                from faster_whisper.audio import decode_audio
+                from streaming_pipeline import (replay_recognition, HyMT2Backend, hym_ready,
+                    split_dialogue_units, _split_long_english_batch)
+                audio = decode_audio(str(source), sampling_rate=16000)
+                if not 0 < len(audio) <= 15 * 60 * 16000:
+                    raise ValueError("녹음 길이는 최대 15분입니다.")
+                local_model = APP_DIR / "models" / model_name
+                path = str(local_model) if all((local_model / name).is_file()
+                    for name in ("model.bin", "config.json", "tokenizer.json")) else model_name
+                if self._cached_model is not None and self._cached_model_key != path:
+                    self._cached_model = None
+                    self._cached_model_key = None
+                if self._cached_model is None:
+                    self.events.put(("status", f"검사용 Whisper {model_name} 불러오는 중..."))
+                    self._cached_model = WhisperModel(path, device="cpu", compute_type="int8", cpu_threads=6)
+                    self._cached_model_key = path
+                model = self._cached_model
+                results = []
+                for timed in (False, True):
+                    results.append(replay_recognition(audio, model, seconds, timed=timed,
+                        reference=reference, progress=lambda msg: self.events.put(("status", msg))))
+                report = {"version": updater.current_version(), "asr_model": model_name,
+                          "capture_seconds": seconds, "audio_file": source.name,
+                          "asr": results, "translation": [],
+                          "note": "Sequential offline replay; no live queue or concurrent load. WER only if reference supplied; translation quality requires human review."}
+                # The same finalized input is used for each engine. Keep only
+                # one llama-server alive at a time and record failures honestly.
+                inputs = [turn for text in results[-1]["translation_inputs"]
+                    for unit in _split_long_english_batch(text)
+                    for turn in split_dialogue_units(unit)]
+                for version in ("Hy-MT2", "Hy-MT3"):
+                    folder, server_path = hym_config(settings, version)
+                    try:
+                        ready = hym_ready(folder, server_path, model_version=version)
+                    except Exception as exc:
+                        report["translation"].append({"model": version, "error": str(exc)})
+                        continue
+                    if not ready:
+                        report["translation"].append({"model": version, "skipped": "not installed"})
+                        continue
+                    backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
+                    rows = []
+                    try:
+                        backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
+                        for i, text in enumerate(inputs, 1):
+                            self.events.put(("status", f"{version} 번역 품질 검사 · {i}/{len(inputs)}"))
+                            started = time.monotonic()
+                            translation = backend.translate(text, "en")
+                            rows.append({"source": text, "korean": translation,
+                                         "seconds": round(time.monotonic()-started, 3)})
+                        report["translation"].append({"model": version, "rows": rows,
+                            "seconds": round(sum(row["seconds"] for row in rows), 3)})
+                    except Exception as exc:
+                        report["translation"].append({"model": version, "rows": rows, "error": str(exc)})
+                    finally:
+                        backend.stop()
+                directory = APP_DIR / "quality_reports"
+                directory.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                report_path = directory / f"quality_{stamp}.json"
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                lines = ["동일 녹음, 동일 Whisper 모델로 비교한 순차 검사 결과"]
+                for result in results:
+                    wer = result["wer"]
+                    label = "신규 시간 기반" if result["path"] == "timed" else "기존 방식"
+                    lines.append(f"{label}: 인식 {result['compute_seconds']:.2f}초 / RTF {result['compute_rtf']:.3f}"
+                        + (f" / WER {wer['wer']*100:.1f}%" if wer else " / 정답 대본 없음"))
+                for item in report["translation"]:
+                    lines.append(f"{item['model']}: " + (
+                        f"실패 · {item['error']}" if "error" in item else
+                        "미설치" if "skipped" in item else f"번역 {item['seconds']:.2f}초"))
+                lines.append("번역 품질 우열 및 실제 회의 지연은 이 수치만으로 판단할 수 없습니다.")
+                self.events.put(("audio_quality_report", ("\n".join(lines), str(report_path))))
+            except Exception as exc:
+                self.events.put(("audio_quality_error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=job, name="AudioQualityCheck", daemon=True).start()
+
     def diagnose_models(self):
         """Check selected speech and translation models without downloading new ones."""
         if self.running:
@@ -1660,6 +1789,9 @@ class App:
                 for name in ("model.bin", "config.json", "tokenizer.json")
             ) else model_name
             if self._cached_model is None or self._cached_model_key != path:
+                # Release the old model before allocating the next one.
+                self._cached_model = None
+                self._cached_model_key = None
                 self.events.put(("model_loading", (model_name, path == model_name)))
                 loaded_model = WhisperModel(
                     path, device="cpu", compute_type="int8", cpu_threads=6
@@ -1744,6 +1876,9 @@ class App:
         threading.Thread(target=job, name="UpdateCheck", daemon=True).start()
 
     def apply_update(self, info):
+        if getattr(self, "_translation_compare_busy", False):
+            messagebox.showinfo("업데이트", "품질 검사가 끝난 뒤 업데이트하세요.")
+            return
         self.status.set(f"v{info['version']} 코드 다운로드 및 검증 중...")
         def job():
             try:
@@ -1822,10 +1957,26 @@ class App:
                     self._model_loading_started = None
                     self._model_loading_name = None
                     self.status.set(f"Whisper {data} 모델 로드 성공 · 오디오 수집 준비 중...")
+                elif kind == "audio_quality_report":
+                    self._translation_compare_busy = False
+                    self.status.set("음성 품질 검사 완료")
+                    summary, report_path = data
+                    if messagebox.askyesno("음성 품질 검사 완료", summary + "\n\n결과 폴더를 열까요?\n" + report_path):
+                        try:
+                            if os.name == "nt":
+                                os.startfile(str(Path(report_path).parent))
+                            else:
+                                subprocess.Popen(["xdg-open", str(Path(report_path).parent)])
+                        except OSError as exc:
+                            messagebox.showerror("결과 폴더 열기", str(exc))
+                elif kind == "audio_quality_error":
+                    self._translation_compare_busy = False
+                    self.status.set("음성 품질 검사 실패")
+                    messagebox.showerror("음성 품질 검사", data)
                 elif kind == "translation_compare_report":
                     self._translation_compare_busy = False
                     self.status.set("번역 비교 완료")
-                    messagebox.showinfo("Hy-MT2 번역 비교", data)
+                    messagebox.showinfo("Hy-MT 번역 비교", data)
                 elif kind == "model_report":
                     self._model_check_busy = False
                     self.status.set("모델 진단 완료 · 결과 팝업을 확인하세요.")
