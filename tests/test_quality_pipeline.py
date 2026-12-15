@@ -808,7 +808,9 @@ class QualityTests(unittest.TestCase):
         # receives exactly one joined audio block, not two recordings.
         source = (Path(__file__).resolve().parent.parent / "streaming_pipeline.py").read_text(encoding="utf-8")
         self.assertIn("block, overlap_tail = add_audio_context(", source)
-        self.assertIn("item = (time.monotonic(), block, rate, cut_mid_speech)", source)
+        self.assertIn("item = (time.monotonic(), block, rate, cut_mid_speech, audio_end, new_start, final)", source)
+        self.assertIn("sample_clock += samples.size", source)
+        self.assertIn("audio_start = audio_end - len(samples) / rate", source)
         self.assertIn("strip_transcript_overlap(", source)
 
     def test_quality_waits_for_pauses_after_minimum_context(self):
