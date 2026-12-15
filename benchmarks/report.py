@@ -20,8 +20,9 @@ def read_model(name):
 
 
 def render_report():
-    quick, hy = read_model("quickmt"), read_model("hymt")
-    models = {"quickmt": quick, "hymt": hy}
+    models = {name: read_model(name) for name in ("quickmt", "hymt", "hymt3", "lfm2")}
+    labels = ["QuickMT", "Hy-MT2", "Hy-MT3", "LFM2"]
+    columns = " | ".join(labels)
     text = [
         "# LiveTranslator offline en→ko model benchmark",
         "",
@@ -31,8 +32,8 @@ def render_report():
         "",
         "## Model comparison",
         "",
-        "| Metric | QuickMT en-ko | Hy-MT2 1.8B Q4_K_M |",
-        "|---|---:|---:|",
+        f"| Metric | {columns} |",
+        "|---|" + "---:|" * len(models),
     ]
     for key, label, suffix in [
         ("chrF", "chrF (small sample, higher is better)", ""),
@@ -45,7 +46,7 @@ def render_report():
         def metric(model):
             value = model.get("metrics", {}).get(key)
             return str(value) + suffix if value is not None else "—"
-        text.append(f"| {label} | {metric(quick)} | {metric(hy)} |")
+        text.append(f"| {label} | " + " | ".join(metric(model) for model in models.values()) + " |")
     text += [
         "",
         "## Execution status",
@@ -60,37 +61,33 @@ def render_report():
         "",
         "## Clean English sentences (reference translation available)",
         "",
-        "| Case | English input | Korean reference | QuickMT | Hy-MT2 |",
-        "|---|---|---|---|---|",
+        f"| Case | English input | Korean reference | {columns} |",
+        "|---|---|---|" + "---|" * len(models),
     ]
     def indexed(result, group):
         return {row["id"]: row for row in result.get("cases", [])
                 if row.get("group") == group}
 
-    by_quick = indexed(quick, "clean")
-    by_hy = indexed(hy, "clean")
     cases = json.loads((ROOT / "en_ko_cases.json").read_text(encoding="utf-8"))
     for entry in cases["clean"]:
-        q = by_quick.get(entry["id"], {}).get("output")
-        h = by_hy.get(entry["id"], {}).get("output")
+        values = [indexed(model, "clean").get(entry["id"], {}).get("output") for model in models.values()]
         text.append(
             "| " + " | ".join(map(cell, [
-                entry["id"], entry["en"], entry["ko"], q, h
+                entry["id"], entry["en"], entry["ko"], *values
             ])) + " |"
         )
     text += [
         "",
         "## Noisy-ASR inputs (qualitative only, not scored)",
         "",
-        "| ID | Misheard English input | QuickMT | Hy-MT2 |",
-        "|---|---|---|---|",
+        f"| ID | Misheard English input | {columns} |",
+        "|---|---|" + "---|" * len(models),
     ]
     for entry in cases["noisy"]:
-        q = indexed(quick, "noisy").get(entry["id"], {}).get("output")
-        h = indexed(hy, "noisy").get(entry["id"], {}).get("output")
+        values = [indexed(model, "noisy").get(entry["id"], {}).get("output") for model in models.values()]
         text.append(
             "| " + " | ".join(map(cell, [
-                entry["id"], entry["en"], q, h
+                entry["id"], entry["en"], *values
             ])) + " |"
         )
     text += [
