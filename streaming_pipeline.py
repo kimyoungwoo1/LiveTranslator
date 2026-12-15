@@ -247,6 +247,17 @@ class SentenceBuffer:
         if not fragment:
             return []
         explicit_continuation = False
+        if language == self.language == "en" and self.text and self.awaiting_continuation:
+            # A partial word following a repeated two-word prefix can be
+            # resolved only from the next observed block. No invented speech.
+            tail = re.search(r"\b((?:[a-z]+ ){2,4})([a-z]{2,5})$", self.text, re.I)
+            head = re.match(r"((?:[a-z]+ ){2,4})([a-z]{4,})\b", fragment, re.I)
+            if tail and head and tail[1].casefold() == head[1].casefold():
+                clipped, complete = tail[2].casefold(), head[2].casefold()
+                if (self.last_fragment.endswith(("...", "…"))
+                        and complete.startswith(clipped) and len(complete) - len(clipped) >= 2):
+                    self.text = self.text[:tail.start()].rstrip()
+                    explicit_continuation = True
         if language == self.language == "en" and self.text and (
             self.awaiting_continuation or not self.TERMINAL.search(self.text)
         ):
@@ -372,7 +383,7 @@ class SentenceBuffer:
                 joiner = "" if language in ("ja", "zh") else " "
                 self.text += joiner
         self.text += fragment
-        self.last_fragment = fragment
+        self.last_fragment = fragment + ("..." if unfinished else "")
         self.count += 1
         should_hold = (
             not unfinished
@@ -480,6 +491,24 @@ def _split_long_english_batch(text, limit=240):
         units.append(text[:offset])
         text = text[offset + 1:]
     return units + [text]
+
+
+def split_dialogue_units(text):
+    """Split clear question/reply boundaries without inventing speaker labels."""
+    boundaries = list(re.finditer(
+        r"\?\s+(?=(?:yes|no|sure|of course|certainly|okay|alright|absolutely|not really)\b)",
+        text, re.I,
+    ))
+    units = []
+    start = 0
+    for boundary in boundaries:
+        part = text[start:boundary.start() + 1].strip()
+        if part:
+            units.append(part)
+        start = boundary.end()
+    if text[start:].strip():
+        units.append(text[start:].strip())
+    return units
 
 
 def resolve_capture_device(pa, selected):
@@ -1776,7 +1805,7 @@ def _build_hym_prompt(text, source_lang, profile="style"):
     )
 
 
-def _build_hym3_prompt(text, source_lang):
+def _build_hym3_previous_prompt(text, source_lang):
     """Hy-MT3 official style instruction, plus bounded current-source terms."""
     # Model-card style instruction, with no previous utterance in the prompt.
     glossary = _hym_glossary_hint(text, source_lang)
@@ -1789,6 +1818,86 @@ def _build_hym3_prompt(text, source_lang):
         "Note that the translation style must strictly conform to [" + style + "]:\n\n"
         + text[:5000]
     )
+
+
+_DIALOGUE_DOMAINS = {
+    "business": "business or purchasing conversation",
+    "meeting": "workplace meeting",
+    "security": "information security discussion",
+    "network": "network troubleshooting",
+    "cloud": "IT or cloud discussion",
+}
+
+def _dialogue_domain(source):
+    counts = {}
+    for _, _, domain in _lookup_builtin_terms(source, 5):
+        counts[domain] = counts.get(domain, 0) + 1
+    if not counts:
+        return ""
+    best = max(counts, key=counts.get)
+    return best if counts[best] >= 2 else ""
+
+def _build_hym3_prompt(text, source_lang, profile="style", domain=""):
+    """Model-card terminology and translation task formats; source is isolated."""
+    if profile == "previous":
+        return _build_hym3_previous_prompt(text, source_lang)
+    if profile == "basic":
+        return "Translate the following text into Korean. Output only the translation.\n\n" + text[:5000]
+    if profile not in ("style", "review"):
+        raise ValueError("Unknown Hy-MT3 prompt profile")
+    source = text
+    if source_lang == "en":
+        source = _clarify_english_meaning(_expand_inspection_switch_states(text))
+    glossary = _hym_glossary_hint(text, source_lang)
+    reference = ""
+    if glossary:
+        pairs = glossary.split(": ", 1)[1].removesuffix(". ").split("; ")
+        reference = "Reference the following translations:\n" + "\n".join(
+            pair.replace(" = ", " translates to ", 1) for pair in pairs
+        ) + "\n\n"
+    guidance = _hym_current_text_guidance(text, source_lang)
+    # Only a fixed domain label is shared, never a previous English or Korean
+    # utterance, names, numbers, or inferred speaker identities.
+    topic = _DIALOGUE_DOMAINS.get(domain, "")
+    if topic:
+        guidance += "Context: " + topic + ". "
+    style = ("natural polite spoken Korean; avoid literal English phrasing and "
+             "unnecessary second-person pronouns; retain each question, reply, "
+             "actor, action, uncertainty, negation, number and proper name")
+    if profile == "review":
+        style = ("idiomatic concise Korean subtitles; use context-appropriate "
+                 "honorifics, avoid literal idioms, preserve every source fact")
+    return (reference + "Translate the following text into Korean. "
+            "Note that the translation style must strictly conform to [" + style + "]. "
+            + guidance + "Output only the translation. Do not add or omit speech.\n\n"
+            + source[:5000])
+
+def _review_flags(source, result):
+    """Conservative, measurable signals; not a semantic correctness oracle."""
+    digits = set(re.findall(r"\d+(?:[.,]\d+)*", source))
+    rendered = set(re.findall(r"\d+(?:[.,]\d+)*", result))
+    return (len(digits - rendered),
+            len(rendered - digits),
+            len(re.findall(r"당신(?:의|도|을|이|은|께|에게)?|좋게 들리|기쁩니다", result)),
+            int(bool(re.search(r"[가-힣]", source)) is False
+                     and not re.search(r"[가-힣]", result)
+                     and len(source.split()) >= 5)))
+
+def _prefer_review(source, original, candidate):
+    if not candidate.strip() or not re.search(r"[가-힣]", candidate):
+        return original
+    if len(candidate) < max(3, len(original) * 0.6) or len(candidate) > max(40, len(original) * 1.5):
+        return original
+    if "\n" in candidate.strip() or re.search(r"^(?:번역|설명|Translation)\s*:", candidate, re.I):
+        return original
+    before, after = _review_flags(source, original), _review_flags(source, candidate)
+    # Never trade numeric fidelity for style. The guard is intentionally
+    # conservative; it cannot certify semantic equivalence.
+    if after[0] > before[0] or after[1] > before[1]:
+        return original
+    if any(a > b for a, b in zip(after, before)):
+        return original
+    return candidate if sum(after) < sum(before) else original
 
 
 class HyMT2Backend:
@@ -1849,16 +1958,17 @@ class HyMT2Backend:
             self.stop()
             raise
 
-    def translate(self, text, source_lang, *, prompt_profile="style"):
+    def translate(self, text, source_lang, *, prompt_profile="style", domain=""):
         if not text.strip():
             return ""
         if source_lang not in ("en", "ja"):
             raise RuntimeError("Hy-MT2는 영어 또는 일본어 원문만 번역하도록 설정돼 있습니다.")
         if not self.process or self.process.poll() is not None:
             raise RuntimeError("Hy-MT2 로컬 번역 서버가 종료되었습니다.")
-        prompt = _build_hym_prompt(text, source_lang, prompt_profile)
-        if self.model_version == "Hy-MT3" and prompt_profile == "style":
-            prompt = _build_hym3_prompt(text, source_lang)
+        if self.model_version == "Hy-MT3" and prompt_profile != "legacy":
+            prompt = _build_hym3_prompt(text, source_lang, prompt_profile, domain)
+        else:
+            prompt = _build_hym_prompt(text, source_lang, prompt_profile)
         payload = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": 220, "stream": False,
@@ -1885,7 +1995,8 @@ class HyMT2Backend:
         """Run an opt-in local A/B comparison on exactly the same source text."""
         results = []
         for source, language in samples:
-            for profile in ("legacy", "style"):
+            profiles = ("previous", "basic", "style") if self.model_version == "Hy-MT3" else ("legacy", "style")
+            for profile in profiles:
                 if stop_event is not None and stop_event.is_set():
                     return results
                 started = time.monotonic()
@@ -1993,7 +2104,7 @@ def add_audio_context(block, previous_tail, rate, quality_mode=True):
     return audio, block[-tail_length:].copy()
 
 
-def strip_transcript_overlap(previous, current, language="en", max_words=16):
+def strip_transcript_overlap(previous, current, language="en", max_words=16, *, unfinished=False):
     """Remove only *verified* duplicate words caused by overlapping audio.
 
     Requires two or more matching words so legitimate repeated one-word
@@ -2020,6 +2131,14 @@ def strip_transcript_overlap(previous, current, language="en", max_words=16):
             # Preserve the exact punctuation and whitespace of newly
             # recognized text; remove duplicate prefix, then strip spacers.
             return current[next_words[n - 1][2]:].lstrip(" \t,.;:!?")
+    if unfinished and prev_words and len(next_words) >= 2:
+        last, first = prev_words[-1][0], next_words[0][0]
+        # Only a long content word at a genuinely open boundary. Never
+        # remove brief standalone replies, proper sentence restarts or "very very".
+        if (last == first and len(last) >= 6
+                and not re.search(r"[.!?][\"'”’]*\s*$", previous)
+                and not re.search(r"[.!?;:]", current[:next_words[1][1]])):
+            return current[next_words[0][2]:].lstrip(" \t,")
     return current
 
 
@@ -2209,7 +2328,7 @@ class PendingPreview:
 
 def run_stream(selected, interval_seconds, language, model, translate, emit_status,
                emit_original, emit_result, stop_event, quality_mode=False, emit_audio_level=None,
-               emit_error=None, *, quality_priority=False, emit_preview=None):
+               emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False):
     pending = queue.Queue(maxsize=6 if quality_mode else 4)
     # Text translation must not stop Whisper from recognizing the next audio block.
     translation_pending = queue.Queue(maxsize=40)
@@ -2225,6 +2344,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     previous_lang = None
     supports_hotwords = _supports_hotwords(model)
     preview = PendingPreview(emit_preview) if emit_preview is not None and assembler else None
+    context_epoch = 0
 
     def queue_audio(block, rate, cut_mid_speech):
         item = (time.monotonic(), block, rate, cut_mid_speech)
@@ -2314,7 +2434,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             return
         if preview is not None:
             preview.invalidate()
-        task = (text, source_lang, captured_at, asr_seconds)
+        task = (text, source_lang, captured_at, asr_seconds, context_epoch)
         try:
             translation_pending.put_nowait(task)
         except queue.Full:
@@ -2332,10 +2452,13 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             )
 
     def translation_worker():
+        previous_domain = ""
+        previous_key = None
+        domain_age = 0
         try:
             while not abort.is_set():
                 try:
-                    text, source_lang, captured_at, asr_seconds = translation_pending.get(
+                    text, source_lang, captured_at, asr_seconds, epoch = translation_pending.get(
                         timeout=0.2
                     )
                 except queue.Empty:
@@ -2358,7 +2481,24 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                 pass
                     continue
                 started = time.monotonic()
-                result = text if source_lang == "ko" else translate(text, source_lang)
+                if translate_final is not None and source_lang in ("en", "ja"):
+                    key = (epoch, source_lang)
+                    if key != previous_key:
+                        previous_domain, domain_age = "", 0
+                    domain = _dialogue_domain(text) if source_lang == "en" else ""
+                    if domain:
+                        previous_domain, domain_age = domain, 0
+                    else:
+                        domain_age += 1
+                    domain = previous_domain if domain_age <= 2 else ""
+                    previous_key = key
+                    result = translate_final(text, source_lang, domain,
+                        lambda: (not abort.is_set() and not stop_event.is_set()
+                                 and pending.empty() and translation_pending.empty()
+                                 and time.monotonic() - captured_at < 2 * interval_seconds
+                                 and time.monotonic() - started < 2.0))
+                else:
+                    result = text if source_lang == "ko" else translate(text, source_lang)
                 duration = time.monotonic() - started
                 if abort.is_set():
                     break
@@ -2406,6 +2546,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             # A skipped audio chunk is a discontinuity: don't join text across it.
             if skipped[0] != seen_skipped:
                 seen_skipped = skipped[0]
+                context_epoch += 1
                 recent_transcript = ""
                 last_recognized_audio_text = ""
                 previous_lang = None
@@ -2423,6 +2564,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             # Preserve quiet but audible Windows loopback feeds.
             if rms < 0.0005:
                 # Do not carry previous-topic vocabulary through an extended pause.
+                context_epoch += 1
                 recent_transcript = ""
                 last_recognized_audio_text = ""
                 previous_lang = None
@@ -2476,7 +2618,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             if quality_mode:
                 if previous_lang == source_lang:
                     original = strip_transcript_overlap(
-                        last_recognized_audio_text, cleaned_original, source_lang
+                        last_recognized_audio_text, cleaned_original, source_lang,
+                        unfinished=bool(assembler and assembler.text and not assembler.TERMINAL.search(assembler.text)),
                     )
                 last_recognized_audio_text = cleaned_original
                 # Feed only new recognized text back as bounded terminology
@@ -2500,7 +2643,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     units = (_split_long_english_batch(assembled_text)
                              if assembled_language == "en" else [assembled_text])
                     for unit in units:
-                        deliver(unit, assembled_language, captured_at, asr_seconds)
+                        for turn in (split_dialogue_units(unit) if split_dialogue and assembled_language == "en" else [unit]):
+                            deliver(turn, assembled_language, captured_at, asr_seconds)
                 if preview is not None:
                     # Snapshot only the unresolved tail, never the completed prefix.
                     if assembler.text and assembler.language in ("en", "ja", "ko"):
@@ -2515,7 +2659,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 text, source_lang = item
                 units = _split_long_english_batch(text) if source_lang == "en" else [text]
                 for unit in units:
-                    deliver(unit, source_lang, time.monotonic(), 0)
+                    for turn in (split_dialogue_units(unit) if split_dialogue and source_lang == "en" else [unit]):
+                        deliver(turn, source_lang, time.monotonic(), 0)
     except BaseException:
         abort.set()
         raise
