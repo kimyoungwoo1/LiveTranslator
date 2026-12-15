@@ -17,6 +17,7 @@ jobs:
     env:
       HF_HUB_DISABLE_TELEMETRY: "1"
       TOKENIZERS_PARALLELISM: "false"
+      HF_HUB_DISABLE_XET: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,27 +32,33 @@ jobs:
       - name: Install CPU-only benchmark packages
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "ctranslate2>=4,<5" "sentencepiece>=0.2,<1" "huggingface_hub>=0.30,<2" "sacrebleu>=2,<3" "psutil>=6,<9"
+          python -m pip install "ctranslate2>=4,<5" "sentencepiece>=0.2,<1" "huggingface_hub>=0.30,<2" "sacrebleu>=2,<3" "psutil>=6,<9" numpy scipy
 
       - name: Test QuickMT on CPU (model fetched once on runner)
         continue-on-error: true
         run: python benchmarks/compare_translation_models.py --engine quickmt --threads 4
 
-      - name: Compile upstream llama.cpp CPU inference server
+      - name: Download pinned official llama.cpp CPU server and verify SHA-256
         continue-on-error: true
         run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
-          cmake -S /tmp/llama.cpp -B /tmp/llama-build -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/llama-build --target llama-server --config Release -j 3
-          /tmp/llama-build/bin/llama-server --version
+          curl --fail --location --retry 2 -o /tmp/llama-cpu.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-x64.tar.gz
+          echo '9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b  /tmp/llama-cpu.tar.gz' | sha256sum --check
+          mkdir -p /tmp/llama-cpu
+          tar -xzf /tmp/llama-cpu.tar.gz -C /tmp/llama-cpu
+          server=$(find /tmp/llama-cpu -type f -name llama-server -print -quit)
+          test -x "$server"
+          echo "LLAMA_SERVER=$server" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$(dirname "$server")" >> "$GITHUB_ENV"
 
-      - name: Test Hy-MT2 1.8B Q4_K_M on CPU (model fetched once on runner)
+      - name: Test Hy-MT2, Hy-MT3 and LFM2 sequentially
         continue-on-error: true
         run: |
-          if test -x /tmp/llama-build/bin/llama-server; then
-            python benchmarks/compare_translation_models.py --engine hymt --threads 4 --llama-server /tmp/llama-build/bin/llama-server
+          if test -n "$LLAMA_SERVER" && test -x "$LLAMA_SERVER"; then
+            for engine in hymt hymt3 lfm2; do
+              python benchmarks/compare_translation_models.py --engine "$engine" --threads 4 --llama-server "$LLAMA_SERVER" || true
+            done
           else
-            echo "Hy-MT2 skipped because llama-server build failed. See build log."
+            echo "GGUF tests skipped because official runtime download failed."
           fi
 
       - name: Prepare side-by-side results
