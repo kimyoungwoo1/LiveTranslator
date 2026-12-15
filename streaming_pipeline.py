@@ -1842,7 +1842,7 @@ def _dialogue_domain(source):
     best = max(counts, key=counts.get)
     return best if counts[best] >= 2 and list(counts.values()).count(counts[best]) == 1 else ""
 
-def _build_hym3_prompt(text, source_lang, profile="style", domain=""):
+def _build_hym3_prompt(text, source_lang, profile="style", domain="", previous_source=""):
     """Model-card terminology and translation task formats; source is isolated."""
     if profile == "previous":
         return _build_hym3_previous_prompt(text, source_lang)
@@ -1850,16 +1850,18 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain=""):
         return "Translate the following text into Korean. Output only the translation.\n\n" + text[:5000]
     if profile not in ("style", "review"):
         raise ValueError("Unknown Hy-MT3 prompt profile")
+    # The raw recognized sentence is authoritative. Avoid injecting paraphrased
+    # English or uninflected Korean verb substitutions into the primary prompt.
     source = text
-    if source_lang == "en":
-        source = _clarify_english_meaning(_expand_inspection_switch_states(text))
     glossary = _hym_glossary_hint(text, source_lang)
     reference = ""
     if glossary:
         pairs = glossary.split(": ", 1)[1].removesuffix(". ").split("; ")
-        reference = "Reference the following translations:\n" + "\n".join(
-            pair.replace(" = ", " translates to ", 1) for pair in pairs
-        ) + "\n\n"
+        pairs = [pair for pair in pairs if not pair.rsplit(" = ", 1)[-1].endswith(("하다", "되다", "있다", "없다"))]
+        if pairs:
+            reference = "Reference the following translations:\n" + "\n".join(
+                pair.replace(" = ", " translates to ", 1) for pair in pairs
+            ) + "\n\n"
     guidance = _hym_current_text_guidance(text, source_lang)
     # Only a fixed domain label is shared, never a previous English or Korean
     # utterance, names, numbers, or inferred speaker identities.
@@ -1872,6 +1874,10 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain=""):
     if profile == "review":
         style = ("idiomatic concise Korean subtitles; use context-appropriate "
                  "honorifics, avoid literal idioms, preserve every source fact")
+        if previous_source:
+            # This is actual previously confirmed English, never a guessed
+            # topic or an earlier Korean translation. Only optional review uses it.
+            reference += "Previous utterance (context only; do NOT translate or repeat):\n" + previous_source[-180:] + "\n\nCURRENT utterance follows.\n"
     return (reference + "Translate the following text into Korean. "
             "Note that the translation style must strictly conform to [" + style + "]. "
             + guidance + "Output only the translation. Do not add or omit speech.\n\n"
@@ -1974,7 +1980,7 @@ class HyMT2Backend:
             self.stop()
             raise
 
-    def translate(self, text, source_lang, *, prompt_profile="style", domain=""):
+    def translate(self, text, source_lang, *, prompt_profile="style", domain="", previous_source=""):
         if not text.strip():
             return ""
         if source_lang not in ("en", "ja"):
@@ -1982,7 +1988,7 @@ class HyMT2Backend:
         if not self.process or self.process.poll() is not None:
             raise RuntimeError("Hy-MT2 로컬 번역 서버가 종료되었습니다.")
         if self.model_version == "Hy-MT3" and prompt_profile != "legacy":
-            prompt = _build_hym3_prompt(text, source_lang, prompt_profile, domain)
+            prompt = _build_hym3_prompt(text, source_lang, prompt_profile, domain, previous_source)
         else:
             prompt = _build_hym_prompt(text, source_lang, prompt_profile)
         payload = {
@@ -2007,7 +2013,7 @@ class HyMT2Backend:
         except (KeyError, TypeError, IndexError, ValueError):
             raise RuntimeError("Hy-MT2 응답 형식을 해석할 수 없습니다.") from None
 
-    def translate_final(self, text, source_lang, domain="", can_review=lambda: False):
+    def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source=""):
         result = self.translate(text, source_lang, domain=domain)
         if (self.model_version != "Hy-MT3" or len(text) > 180
                 or not any(_review_flags(text, result))):
@@ -2015,7 +2021,18 @@ class HyMT2Backend:
         if not can_review():
             return result
         try:
-            candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain)
+            # Real previous utterance is useful for short pronoun-heavy replies.
+            context = previous_source if (source_lang == "en" and re.search(
+                r"\b(?:it|this|that|they|them|these|those|he|she|we|you)\b", text, re.I)) else ""
+            candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain,
+                                       previous_source=context)
+            # Prevent previously mentioned Latin names/identifiers leaking into
+            # the current sentence. Numeric and polarity checks are separate.
+            if context:
+                past_only = set(re.findall(r"\b[A-Z][A-Za-z0-9._-]{2,}\b", context)) - set(
+                    re.findall(r"\b[A-Z][A-Za-z0-9._-]{2,}\b", text))
+                if any(name in candidate and name not in result for name in past_only):
+                    return result
             return _prefer_review(text, result, candidate)
         except Exception:
             # Optional quality work must never interrupt the primary translation.
@@ -2459,10 +2476,13 @@ class TimedTranscript:
                                overlap[-1][1] >= old[-1][1] - 0.35 and
                                len(overlap) >= max(1, len(old) * 0.55))
                 if not covered or _timed_confidence(overlap) + 0.12 < _timed_confidence(old):
-                    # Avoid emitting a new word which overlaps a retained old
-                    # word; keep genuine later repetitions at distinct times.
-                    edge = old[-1][1]
-                    fresh = old + [w for w in following if _timed_mid(w) >= edge - 0.06]
+                    # Recover confident, previously unrecognized speech before
+                    # or after the old tail; never concatenate two competing
+                    # interpretations of the same acoustic interval.
+                    before = [w for w in overlap if w[1] <= old[0][0] + 0.05 and w[3] >= 0.55]
+                    later = [w for w in overlap + following
+                             if _timed_mid(w) >= old[-1][1] + 0.02]
+                    fresh = before + old + later
                 self.reconciled += 1
         cutoff = end if final else end - TIMED_HOLD_SECONDS
         committed = [w for w in fresh if _timed_mid(w) <= cutoff]
@@ -2543,13 +2563,128 @@ def decode_timed_window(model, audio, offset, *, beam=5, retry_allowed=lambda: F
     if (len(words) >= 2 and _timed_confidence(words) < 0.55
             and time.monotonic() - started < 2.0 and retry_allowed()):
         retried = True
-        alternative, alternate_approx = decode(min(8, max(5, beam + 2)))
+        try:
+            alternative, alternate_approx = decode(min(8, max(5, beam + 2)))
+        except Exception:
+            # The original successful decode is still available.
+            return words, approximate, retried
         if (alternative and len(alternative) >= len(words) * 0.7
                 and alternative[0][0] <= words[0][0] + 0.35
                 and alternative[-1][1] >= words[-1][1] - 0.35
                 and _timed_confidence(alternative) >= _timed_confidence(words) + 0.1):
             words, approximate = alternative, alternate_approx
     return words, approximate, retried
+
+
+def should_finalize_timed_audio(count, quiet, rate, seconds):
+    # Prefer a real pause after 2.8s rather than forcing every block to the
+    # configured maximum. Keep a hard limit to bound delay during continuous speech.
+    minimum = min(3.0, max(2.0, float(seconds)))
+    maximum = min(9.0, max(5.0, float(seconds) + 1.0))
+    return count >= int(rate * maximum) or (
+        count >= int(rate * minimum) and quiet >= int(rate * 0.55)
+    )
+
+
+def iter_replay_windows(audio, seconds, timed):
+    """Same capture window and overlap policy, using a local 16 kHz recording."""
+    tail = np.empty(0, dtype=np.float32)
+    start = count = quiet = 0
+    size = len(audio)
+    for at in range(0, size, 1600):
+        piece = audio[at:at+1600]
+        count += len(piece)
+        quiet = quiet + len(piece) if float(np.sqrt(np.mean(piece * piece))) < 0.0015 else 0
+        ready = (should_finalize_timed_audio(count, quiet, 16000, seconds) if timed
+                 else should_finalize_audio(count, quiet, 16000, seconds, True))
+        if not ready and at + len(piece) < size:
+            continue
+        end = at + len(piece)
+        block, tail = add_audio_context(audio[start:end], tail, 16000, True,
+            overlap_seconds=TIMED_OVERLAP_SECONDS if timed else QUALITY_OVERLAP_SECONDS)
+        yield block, end / 16000, quiet < int(16000 * 0.28), end == size, quiet >= int(16000 * 0.55)
+        start, count, quiet = end, 0, 0
+
+
+def score_recognition(reference, hypothesis):
+    """Word error rate, without silently removing missing passages."""
+    def normalize(text):
+        return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text.casefold().replace("’", "'"))
+    expected, actual = normalize(reference), normalize(hypothesis)
+    if not expected:
+        return None
+    # Bounded recording length keeps the edit-distance calculation manageable.
+    row = list(range(len(actual) + 1))
+    for i, word in enumerate(expected, 1):
+        new = [i]
+        for j, candidate in enumerate(actual, 1):
+            new.append(min(new[-1]+1, row[j]+1, row[j-1]+(word != candidate)))
+        row = new
+    return {"errors": row[-1], "reference_words": len(expected),
+            "wer": round(row[-1]/len(expected), 4)}
+
+
+def replay_recognition(audio, model, seconds, *, timed, progress=lambda _: None, reference=""):
+    """Real model inference using production reconciliation; no audio device or upload."""
+    if timed and not supports_timed_recognition(model):
+        raise RuntimeError("현재 Whisper 실행기는 단어 시간 정보를 지원하지 않습니다.")
+    assembler = TimedSentenceBuffer(seconds) if timed else SentenceBuffer(seconds)
+    timeline = TimedTranscript() if timed else None
+    output, raw_output = [], []
+    previous = ""
+    retries = approximate = 0
+    compute = 0.0
+    last_retry = float("-inf")
+    for block, end, cut, final, pause in iter_replay_windows(audio, seconds, timed):
+        progress(f"{'신규 시간 기반' if timed else '기존 방식'} 인식 검사 · {end:.0f}/{len(audio)/16000:.0f}초")
+        if float(np.sqrt(np.mean(block * block))) < 0.0005:
+            if timed:
+                output.extend(item[0] for item in assembler.add_words(timeline.flush(), final=True))
+                timeline.reset()
+            else:
+                item = assembler.flush()
+                if item:
+                    output.append(item[0])
+                previous = ""
+            continue
+        started = time.monotonic()
+        if timed:
+            words, coarse, retried = decode_timed_window(model, block, end-len(block)/16000,
+                retry_allowed=lambda: time.monotonic()-last_retry >= 15)
+            if retried:
+                retries += 1
+                last_retry = time.monotonic()
+            approximate += coarse
+            stable = timeline.accept(words, end-len(block)/16000, end, final=final or pause)
+            raw_output.append(_timed_text(stable))
+            output.extend(item[0] for item in assembler.add_words(stable, final=final or pause))
+        else:
+            segments, _ = model.transcribe(block, language="en", beam_size=5, best_of=1,
+                temperature=0, initial_prompt=None, without_timestamps=True,
+                condition_on_previous_text=False, vad_filter=False)
+            cleaned = collapse_asr_restarts(_join_recognized_segments(segments, "en", True))
+            fresh = strip_transcript_overlap(previous, cleaned, "en",
+                unfinished=bool(assembler.text and not assembler.TERMINAL.search(assembler.text)))
+            if cleaned:
+                previous = cleaned
+            if fresh:
+                raw_output.append(fresh)
+                output.extend(item[0] for item in assembler.add(fresh, "en", end, cut_mid_speech=cut))
+        compute += time.monotonic()-started
+    if timed:
+        tail = timeline.flush()
+        raw_output.append(_timed_text(tail))
+        output.extend(item[0] for item in assembler.add_words(tail, final=True))
+    else:
+        item = assembler.flush()
+        if item:
+            output.append(item[0])
+    duration = len(audio)/16000
+    return {"path": "timed" if timed else "legacy", "recognized": raw_output,
+            "translation_inputs": output, "audio_seconds": round(duration, 2),
+            "compute_seconds": round(compute, 2), "compute_rtf": round(compute/max(duration, 0.001), 3),
+            "retries": retries, "coarse_segments": approximate,
+            "wer": score_recognition(reference, " ".join(output)) if reference.strip() else None}
 
 
 class PendingPreview:
@@ -2679,9 +2814,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     quiet_samples += samples.size
                 else:
                     quiet_samples = 0
-                if not should_finalize_audio(
+                if not (should_finalize_timed_audio(count, quiet_samples, rate, interval_seconds) if timed_mode else should_finalize_audio(
                     count, quiet_samples, rate, interval_seconds, quality_mode
-                ):
+                )):
                     continue
                 block = np.concatenate(parts)
                 block, overlap_tail = add_audio_context(
@@ -2690,10 +2825,11 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 )
                 cut_mid_speech = quality_mode and quiet_samples < int(rate * 0.28)
                 new_start = (sample_clock - count) / rate
+                pause_end = timed_mode and quiet_samples >= int(rate * 0.55)
                 parts = []
                 count = 0
                 quiet_samples = 0
-                queue_audio(block, rate, cut_mid_speech, sample_clock / rate, new_start)
+                queue_audio(block, rate, cut_mid_speech, sample_clock / rate, new_start, pause_end)
             if parts and not abort.is_set():
                 # The last few seconds may be shorter than a live audio block.
                 block, _ = add_audio_context(np.concatenate(parts), overlap_tail, rate, quality_mode,
@@ -2745,6 +2881,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
 
     def translation_worker():
         previous_domain = ""
+        previous_source = ""
         previous_key = None
         domain_age = 0
         try:
@@ -2777,6 +2914,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     key = (epoch, source_lang)
                     if key != previous_key:
                         previous_domain, domain_age = "", 0
+                        previous_source = ""
                     domain = _dialogue_domain(text) if source_lang == "en" else ""
                     if domain:
                         previous_domain, domain_age = domain, 0
@@ -2791,7 +2929,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                         lambda: (not abort.is_set() and not stop_event.is_set()
                                  and pending.empty() and translation_pending.empty()
                                  and time.monotonic() - captured_at < 2 * interval_seconds
-                                 and time.monotonic() - started < 2.0))
+                                 and time.monotonic() - started < 2.0),
+                        previous_source=previous_source)
+                    previous_source = text[-180:]
                 else:
                     result = text if source_lang == "ko" else translate(text, source_lang)
                 duration = time.monotonic() - started
@@ -2844,6 +2984,10 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 if last_audio_end is not None and new_start > last_audio_end + 0.02:
                     deliver_timed(assembler.add_words(timeline.flush(), final=True), captured_at, 0)
                     timeline.reset()
+                    # Audio carried from a dropped window is not continuous
+                    # with the last accepted audio. Retain only new samples.
+                    fresh_count = max(0, int(round((audio_end-new_start)*rate)))
+                    samples = samples[-fresh_count:] if fresh_count else samples[:0]
                     context_epoch += 1
                     emit_status("음성 구간 누락 감지 · 문맥을 초기화했습니다.")
                 last_audio_end = audio_end
@@ -2854,7 +2998,10 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 audio = resample_poly(samples, 16000, rate).astype(np.float32)
                 if float(np.sqrt(np.mean(audio * audio))) < 0.0005:
                     deliver_timed(assembler.add_words(timeline.flush(), final=True), captured_at, 0)
-                    timeline.reset()
+                    # Preserve watermark: overlapping audio may be present in
+                    # the next window, even when this one was silent.
+                    timeline.pending = []
+                    timeline.last_end = audio_end
                     context_epoch += 1
                     if preview is not None:
                         preview.invalidate()
