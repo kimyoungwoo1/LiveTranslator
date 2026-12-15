@@ -24,7 +24,7 @@ class RecognitionProfileTests(unittest.TestCase):
         self.assertEqual(self.resolve(profile='실시간 우선'), ('base', 3))
 
     def test_explicit_model_overrides_are_respected(self):
-        for model in ('base', 'small', 'tiny'):
+        for model in ('base', 'small', 'tiny', 'medium'):
             with self.subTest(model=model):
                 self.assertEqual(self.resolve(model=model), (model, 5))
 
