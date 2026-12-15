@@ -413,6 +413,27 @@ class QualityTests(unittest.TestCase):
             "A new order should be sent today."
         )
 
+    def test_open_boundary_can_remove_repeated_long_word(self):
+        dedup = self.pipeline.strip_transcript_overlap
+        self.assertEqual(dedup("Check the certificate", "certificate expires tomorrow", unfinished=True),
+                         "expires tomorrow")
+        self.assertEqual(dedup("Check the certificate.", "Certificate expires tomorrow", unfinished=True),
+                         "Certificate expires tomorrow")
+        self.assertEqual(dedup("Yes", "Yes, yes.", unfinished=True), "Yes, yes.")
+
+    def test_ellipsis_restart_requires_observed_word_completion(self):
+        buf = self.pipeline.SentenceBuffer(3)
+        self.assertEqual(buf.add("This new or...", "en", 0), [])
+        self.assertEqual(buf.add("this new order is delivered.", "en", 3),
+                         [("this new order is delivered.", "en")])
+
+    def test_dialogue_split_preserves_all_recognized_words(self):
+        split = self.pipeline.split_dialogue_units
+        text = "Could you check the logs? Sure, I will. Do you have access?"
+        self.assertEqual(split(text), ["Could you check the logs?", "Sure, I will. Do you have access?"])
+        self.assertEqual(" ".join(split(text)), text)
+        self.assertEqual(split("What about the server? I am not sure."), ["What about the server? I am not sure."])
+
     def test_overlapping_audio_is_used_only_in_quality_mode(self):
         source = (Path(__file__).resolve().parent.parent / "streaming_pipeline.py").read_text(encoding="utf-8")
         self.assertIn("QUALITY_OVERLAP_SECONDS = 0.9", source)
