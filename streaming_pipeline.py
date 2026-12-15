@@ -1890,6 +1890,9 @@ def _prefer_review(source, original, candidate):
         return original
     if "\n" in candidate.strip() or re.search(r"^(?:번역|설명|Translation)\s*:", candidate, re.I):
         return original
+    negative = r"(?:않|못|없|아니|불가능|안\s)"
+    if bool(re.search(negative, original)) != bool(re.search(negative, candidate)):
+        return original
     before, after = _review_flags(source, original), _review_flags(source, candidate)
     # Never trade numeric fidelity for style. The guard is intentionally
     # conservative; it cannot certify semantic equivalence.
@@ -1990,6 +1993,19 @@ class HyMT2Backend:
             raise RuntimeError(f"Hy-MT2 로컬 번역 응답 실패: {exc}") from None
         except (KeyError, TypeError, IndexError, ValueError):
             raise RuntimeError("Hy-MT2 응답 형식을 해석할 수 없습니다.") from None
+
+    def translate_final(self, text, source_lang, domain="", can_review=lambda: False):
+        result = self.translate(text, source_lang, domain=domain)
+        if self.model_version != "Hy-MT3" or not any(_review_flags(text, result)):
+            return result
+        if not can_review():
+            return result
+        try:
+            candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain)
+            return _prefer_review(text, result, candidate)
+        except Exception:
+            # Optional quality work must never interrupt the primary translation.
+            return result
 
     def compare_translation_profiles(self, samples, stop_event=None):
         """Run an opt-in local A/B comparison on exactly the same source text."""
