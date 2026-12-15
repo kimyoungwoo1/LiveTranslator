@@ -20,7 +20,7 @@ jobs:
           python-version: "3.12"
       - name: Install real model inference dependencies
         run: python -m pip install faster-whisper scipy pyarrow huggingface_hub
-      - name: Run actual public English audio through legacy and timed recognition
+      - name: Run real English audio through production file decoder and both recognition paths
         run: python benchmarks/public_audio_replay.py
       - uses: actions/upload-artifact@v4
         if: always()
