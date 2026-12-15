@@ -16,13 +16,12 @@ import numpy as np
 import pyarrow.parquet as pq
 from huggingface_hub import hf_hub_download
 from faster_whisper import WhisperModel
-from faster_whisper.audio import decode_audio
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 # Only Windows device APIs are unused in file replay.
 with mock.patch.dict(sys.modules, {"pyaudiowpatch": ModuleType("pyaudiowpatch")}):
-    from streaming_pipeline import replay_recognition
+    from streaming_pipeline import replay_recognition, decode_local_audio
 
 DATASET = "hf-internal-testing/librispeech_asr_dummy"
 
@@ -32,7 +31,7 @@ def main():
     table = pq.read_table(file, columns=["audio","text","id"])
     parts, references, ids = [], [], []
     for row in table.slice(0, 5).to_pylist():
-        audio = decode_audio(io.BytesIO(row["audio"]["bytes"]), sampling_rate=16000)
+        audio = decode_local_audio(io.BytesIO(row["audio"]["bytes"]), max_seconds=60)
         parts.extend([audio, np.zeros(3200, dtype=np.float32)])
         references.append(row["text"])
         ids.append(row["id"])
