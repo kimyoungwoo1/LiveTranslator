@@ -27,6 +27,10 @@ OUTPUT_DIR = ROOT / "results"
 HY_REPO = "tencent/Hy-MT2-1.8B-GGUF"
 HY_FILENAME = "Hy-MT2-1.8B-Q4_K_M.gguf"
 QUICK_REPO = "quickmt/quickmt-en-ko"
+HY3_REPO = "tencent/Hy-MT3-1.8B-GGUF"
+HY3_FILENAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
+LFM_REPO = "gyung/lfm2-1.2b-koen-mt-v8-rl-10k-merged-GGUF"
+LFM_FILENAME = "lfm2-1.2b-koen-mt-v8-rl-10k-merged-Q4_K_M.gguf"
 
 
 def quickmt_model(threads):
@@ -68,10 +72,18 @@ def json_post(url, payload, timeout=130):
 
 
 @contextlib.contextmanager
-def hymt_model(server_path, threads, port):
+def hymt_model(server_path, threads, port, engine="hymt"):
     """Run the actual CPU llama.cpp model locally via an HTTP-only loopback."""
     from huggingface_hub import hf_hub_download
-    model_path = hf_hub_download(HY_REPO, filename=HY_FILENAME)
+    repo, filename = {"hymt": (HY_REPO, HY_FILENAME), "hymt3": (HY3_REPO, HY3_FILENAME),
+                      "lfm2": (LFM_REPO, LFM_FILENAME)}[engine]
+    model_path = hf_hub_download(repo, filename=filename)
+    if engine == "hymt3":
+        from types import ModuleType
+        from unittest import mock
+        sys.path.insert(0, str(ROOT.parent))
+        with mock.patch.dict(sys.modules, {"pyaudiowpatch": ModuleType("pyaudiowpatch")}):
+            from streaming_pipeline import _build_hym3_prompt, _repair_clear_korean_idiom_mistranslations
     executable = Path(server_path).expanduser().resolve()
     if not executable.is_file():
         raise FileNotFoundError(
@@ -103,29 +115,35 @@ def hymt_model(server_path, threads, port):
         if not ready:
             log.seek(0)
             raise RuntimeError(
-                "Hy-MT2 llama-server failed to start. Log tail:\n" +
+                f"{engine} llama-server failed to start. Log tail:\n" +
                 log.read()[-3500:]
             )
 
         def translate(text):
+            if engine == "lfm2":
+                # Author's documented chat format.
+                messages = [{"role": "system", "content": "Translate to Korean."},
+                            {"role": "user", "content": text}]
+            elif engine == "hymt3":
+                messages = [{"role": "user", "content": _build_hym3_prompt(text, "en")}]
+            else:
+                messages = [{"role": "user", "content":
+                    "Translate the following English text into natural Korean. "
+                    "Preserve all numbers, amounts and proper names faithfully. "
+                    "Output only the translation, without explanations.\n\n" + text}]
             request = {
-                "model": HY_FILENAME,
-                "messages": [{
-                    "role": "user",
-                    "content":
-                        "Translate the following English text into natural Korean. "
-                        "Preserve all numbers, amounts and proper names faithfully. "
-                        "Output only the translation, without explanations.\n\n" + text
-                }],
+                "model": filename,
+                "messages": messages,
                 "temperature": 0,
                 "max_tokens": 180,
                 "stream": False
             }
             obj = json_post(f"http://127.0.0.1:{port}/v1/chat/completions", request)
-            return obj["choices"][0]["message"]["content"].strip()
+            result = obj["choices"][0]["message"]["content"].strip()
+            return _repair_clear_korean_idiom_mistranslations(text, result, "en") if engine == "hymt3" else result
 
         yield translate, {
-            "model": HY_REPO, "quantization": "Q4_K_M",
+            "model": repo, "quantization": "Q4_K_M",
             "backend": "llama.cpp llama-server CPU",
             "server_pid": server.pid,
             "source": model_path
@@ -209,7 +227,7 @@ def run_cases(translate, name, model_info, data, limit):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--engine", choices=("quickmt", "hymt"), required=True)
+    p.add_argument("--engine", choices=("quickmt", "hymt", "hymt3", "lfm2"), required=True)
     p.add_argument("--llama-server", default="")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--port", type=int, default=18081)
@@ -225,8 +243,8 @@ def main():
             result = run_cases(translate, args.engine, info, data, args.limit)
         else:
             if not args.llama_server:
-                p.error("--llama-server is required with --engine hymt")
-            with hymt_model(args.llama_server, args.threads, args.port) as (translate, info):
+                p.error("--llama-server is required for GGUF models")
+            with hymt_model(args.llama_server, args.threads, args.port, args.engine) as (translate, info):
                 result = run_cases(translate, args.engine, info, data, args.limit)
         result["success"] = True
         result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
