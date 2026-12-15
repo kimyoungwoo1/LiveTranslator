@@ -35,6 +35,7 @@ class SentenceBuffer:
         self.first_at = None
         self.count = 0
         self.last_fragment = ""
+        self.last_was_ellipsis = False
         self.awaiting_continuation = False
 
     def flush(self):
@@ -247,22 +248,25 @@ class SentenceBuffer:
         if not fragment:
             return []
         explicit_continuation = False
-        if language == self.language == "en" and self.text and self.awaiting_continuation:
-            # A partial word following a repeated two-word prefix can be
-            # resolved only from the next observed block. No invented speech.
-            tail = re.search(r"\b((?:[a-z]+ ){2,4})([a-z]{2,5})$", self.text, re.I)
-            head = re.match(r"((?:[a-z]+ ){2,4})([a-z]{4,})\b", fragment, re.I)
-            if tail and head and tail[1].casefold() == head[1].casefold():
-                clipped, complete = tail[2].casefold(), head[2].casefold()
-                if (self.last_fragment.endswith(("...", "…"))
-                        and complete.startswith(clipped) and len(complete) - len(clipped) >= 2):
-                    self.text = self.text[:tail.start()].rstrip()
-                    explicit_continuation = True
+        if (language == self.language == "en" and self.text
+                and self.awaiting_continuation and self.last_was_ellipsis):
+            # Only replace a visibly clipped word with an actually observed
+            # completion after an identical multiword prefix.
+            for count in (4, 3, 2):
+                prefix = rf"((?:[a-z]+ ){{{count}}})"
+                tail = re.search(r"\b" + prefix + r"([a-z]{2,5})$", self.text, re.I)
+                head = re.match(prefix + r"([a-z]{4,})\b", fragment, re.I)
+                if tail and head and tail[1].casefold() == head[1].casefold():
+                    clipped, complete = tail[2].casefold(), head[2].casefold()
+                    if complete.startswith(clipped) and len(complete) - len(clipped) >= 2:
+                        self.text = self.text[:tail.start()].rstrip()
+                        explicit_continuation = True
+                        break
         if language == self.language == "en" and self.text and (
             self.awaiting_continuation or not self.TERMINAL.search(self.text)
         ):
             continued = re.sub(r"^(?:\.{2,}|…)\s*(?=\w)", "", fragment)
-            explicit_continuation = continued != fragment
+            explicit_continuation = explicit_continuation or continued != fragment
             fragment = continued
         if (language == self.language == "en" and self.awaiting_continuation
                 and re.search(r"\b(?:but|because)$", self.text, re.IGNORECASE)
@@ -383,7 +387,8 @@ class SentenceBuffer:
                 joiner = "" if language in ("ja", "zh") else " "
                 self.text += joiner
         self.text += fragment
-        self.last_fragment = fragment + ("..." if unfinished else "")
+        self.last_fragment = fragment
+        self.last_was_ellipsis = unfinished
         self.count += 1
         should_hold = (
             not unfinished
@@ -1835,7 +1840,7 @@ def _dialogue_domain(source):
     if not counts:
         return ""
     best = max(counts, key=counts.get)
-    return best if counts[best] >= 2 else ""
+    return best if counts[best] >= 2 and list(counts.values()).count(counts[best]) == 1 else ""
 
 def _build_hym3_prompt(text, source_lang, profile="style", domain=""):
     """Model-card terminology and translation task formats; source is isolated."""
@@ -1874,12 +1879,13 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain=""):
 
 def _review_flags(source, result):
     """Conservative, measurable signals; not a semantic correctness oracle."""
-    digits = set(re.findall(r"\d+(?:[.,]\d+)*", source))
-    rendered = set(re.findall(r"\d+(?:[.,]\d+)*", result))
-    return (len(digits - rendered),
-            len(rendered - digits),
+    from collections import Counter
+    digits = Counter(re.findall(r"\d+(?:[.,]\d+)*", source))
+    rendered = Counter(re.findall(r"\d+(?:[.,]\d+)*", result))
+    return (sum((digits - rendered).values()),
+            sum((rendered - digits).values()),
             len(re.findall(r"당신(?:의|도|을|이|은|께|에게)?|좋게 들리|기쁩니다", result)),
-            int(bool(re.search(r"[가-힣]", source)) is False
+            int(not re.search(r"[가-힣]", source)
                      and not re.search(r"[가-힣]", result)
                      and len(source.split()) >= 5)))
 
@@ -1892,6 +1898,13 @@ def _prefer_review(source, original, candidate):
         return original
     negative = r"(?:않|못|없|아니|불가능|안\s)"
     if bool(re.search(negative, original)) != bool(re.search(negative, candidate)):
+        return original
+    # Preserve already-rendered identifiers/acronyms and the question form.
+    identifiers = set(re.findall(r"\b[A-Za-z][A-Za-z0-9._/-]{1,}\b", source))
+    retained = {name for name in identifiers if name in original}
+    if any(name not in candidate for name in retained):
+        return original
+    if original.count("?") != candidate.count("?"):
         return original
     before, after = _review_flags(source, original), _review_flags(source, candidate)
     # Never trade numeric fidelity for style. The guard is intentionally
@@ -1983,7 +1996,7 @@ class HyMT2Backend:
             method="POST"
         )
         try:
-            with urlrequest.urlopen(request, timeout=35) as response:
+            with urlrequest.urlopen(request, timeout=5 if prompt_profile == "review" else 35) as response:
                 answer = json.loads(response.read(1_000_000))
             translated = answer["choices"][0]["message"]["content"].strip()
             if not translated:
@@ -1996,7 +2009,8 @@ class HyMT2Backend:
 
     def translate_final(self, text, source_lang, domain="", can_review=lambda: False):
         result = self.translate(text, source_lang, domain=domain)
-        if self.model_version != "Hy-MT3" or not any(_review_flags(text, result)):
+        if (self.model_version != "Hy-MT3" or len(text) > 180
+                or not any(_review_flags(text, result))):
             return result
         if not can_review():
             return result
@@ -2123,8 +2137,8 @@ def add_audio_context(block, previous_tail, rate, quality_mode=True):
 def strip_transcript_overlap(previous, current, language="en", max_words=16, *, unfinished=False):
     """Remove only *verified* duplicate words caused by overlapping audio.
 
-    Requires two or more matching words so legitimate repeated one-word
-    replies (e.g. 'Yes. Yes.') are not discarded. Skips Japanese because it
+    Normally requires two matching words; only an explicitly unfinished
+    boundary permits a single long content word. Skips Japanese because it
     lacks consistent word boundaries; Japanese keeps the exact ASR output.
     """
     current = current.strip()
@@ -2505,6 +2519,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     if domain:
                         previous_domain, domain_age = domain, 0
                     else:
+                        current_domains = {item[2] for item in _lookup_builtin_terms(text, 5)}
+                        if current_domains and previous_domain not in current_domains:
+                            previous_domain = ""
                         domain_age += 1
                     domain = previous_domain if domain_age <= 2 else ""
                     previous_key = key
@@ -2562,7 +2579,6 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             # A skipped audio chunk is a discontinuity: don't join text across it.
             if skipped[0] != seen_skipped:
                 seen_skipped = skipped[0]
-                context_epoch += 1
                 recent_transcript = ""
                 last_recognized_audio_text = ""
                 previous_lang = None
@@ -2570,6 +2586,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     item = assembler.flush()
                     if item:
                         deliver(item[0], item[1], captured_at, 0)
+                context_epoch += 1
             if time.monotonic() - captured_at > max(12.0, 4 * interval_seconds):
                 skipped[0] += 1
                 emit_status(f"지연된 음성 {skipped[0]}개 건너뜀 · CPU 성능 또는 모델을 확인하세요.")
@@ -2580,7 +2597,6 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             # Preserve quiet but audible Windows loopback feeds.
             if rms < 0.0005:
                 # Do not carry previous-topic vocabulary through an extended pause.
-                context_epoch += 1
                 recent_transcript = ""
                 last_recognized_audio_text = ""
                 previous_lang = None
@@ -2589,6 +2605,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     item = assembler.flush()
                     if item:
                         deliver(item[0], item[1], captured_at, 0)
+                context_epoch += 1
                 continue
             before = time.monotonic()
             audio = resample_poly(samples, 16000, rate).astype(np.float32)
