@@ -1887,7 +1887,7 @@ def _review_flags(source, result):
             len(re.findall(r"당신(?:의|도|을|이|은|께|에게)?|좋게 들리|기쁩니다", result)),
             int(not re.search(r"[가-힣]", source)
                      and not re.search(r"[가-힣]", result)
-                     and len(source.split()) >= 5)))
+                     and len(source.split()) >= 5))
 
 def _prefer_review(source, original, candidate):
     if not candidate.strip() or not re.search(r"[가-힣]", candidate):
