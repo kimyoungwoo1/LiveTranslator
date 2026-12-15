@@ -2120,7 +2120,7 @@ QUALITY_OVERLAP_SECONDS = 0.9
 _OVERLAP_WORD = re.compile(r"\b[\w']+\b", re.UNICODE)
 
 
-def add_audio_context(block, previous_tail, rate, quality_mode=True):
+def add_audio_context(block, previous_tail, rate, quality_mode=True, *, overlap_seconds=QUALITY_OVERLAP_SECONDS):
     """Return audio for ASR plus the tail to carry into the next block.
 
     Both arrays must be mono samples with the same sample rate. No audio is
@@ -2128,7 +2128,7 @@ def add_audio_context(block, previous_tail, rate, quality_mode=True):
     """
     if not quality_mode or block.size == 0:
         return block, np.empty(0, dtype=np.float32)
-    tail_length = min(block.size, max(1, int(rate * QUALITY_OVERLAP_SECONDS)))
+    tail_length = min(block.size, max(1, int(rate * overlap_seconds)))
     audio = (np.concatenate((previous_tail, block))
              if previous_tail.size else block)
     return audio, block[-tail_length:].copy()
@@ -2308,6 +2308,250 @@ def recognition_prompt(recent_transcript, language, quality_mode, quality_priori
     return recent_transcript[-140:] or None
 
 
+# v0.7: bounded audio-clock reconciliation. No sentence-specific corrections.
+TIMED_OVERLAP_SECONDS = 2.0
+TIMED_HOLD_SECONDS = 1.05
+
+
+def supports_timed_recognition(model):
+    try:
+        from inspect import signature
+        return "word_timestamps" in signature(model.transcribe).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def timed_words(segments, offset, duration):
+    """Convert decoder word timestamps to the capture sample clock.
+
+    Tuple: (start, end, observed text, decoder confidence). Confidence is
+    a ranking signal, not a calibrated probability of correctness.
+    """
+    import math
+    output = []
+    approximate = 0
+    for segment in segments:
+        if not getattr(segment, "text", "").strip():
+            continue
+        # Independent low-confidence silence evidence, not a word blacklist.
+        if (getattr(segment, "no_speech_prob", 0) >= 0.8
+                and getattr(segment, "avg_logprob", 0) <= -1.2):
+            continue
+        words = getattr(segment, "words", None)
+        if not words:
+            # Preserve speech if word alignment is unavailable. Do not invent
+            # per-word timestamps; the entire segment is one coarse unit.
+            words = [segment]
+            approximate += 1
+        for word in words:
+            value = str(getattr(word, "word", getattr(word, "text", "")))
+            try:
+                start, end = float(word.start), float(word.end)
+                probability = float(getattr(word, "probability", 0.4))
+            except (AttributeError, TypeError, ValueError):
+                raise RuntimeError("음성 인식 타임스탬프를 읽을 수 없습니다.") from None
+            if not all(math.isfinite(x) for x in (start, end, probability)):
+                raise RuntimeError("잘못된 음성 인식 시간 정보입니다.")
+            if not value.strip():
+                continue
+            start = min(duration, max(0.0, start))
+            end = min(duration, max(start, end))
+            # Keep zero-duration tokens attached to their observed position.
+            output.append((offset + start, offset + end, value, min(1.0, max(0.0, probability))))
+    return sorted(output, key=lambda w: (w[0], w[1])), approximate
+
+
+def _timed_mid(word):
+    return (word[0] + word[1]) / 2
+
+
+def _timed_key(word):
+    return re.sub(r"[^\w']+", "", word[2].casefold())
+
+
+def _timed_text(words):
+    # Whisper usually includes leading spaces, but a segment can omit them.
+    return " ".join(w[2].strip() for w in words if w[2].strip())
+
+
+def _timed_confidence(words):
+    return sum(w[3] for w in words) / max(1, len(words))
+
+
+class TimedTranscript:
+    """Hold an uncommitted audio tail and reconcile it on the next decode.
+
+    A time watermark prevents already committed words from being emitted
+    again. At an overlapping seam, identical observed words provide a
+    timestamp anchor. Otherwise prefer the higher-confidence overlapping
+    interpretation, with a coverage check. No past transcript is fabricated.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.pending = []
+        self.watermark = float("-inf")
+        self.last_end = None
+        self.committed = []
+        self.reconciled = 0
+
+    def flush(self):
+        result = self.pending
+        self.pending = []
+        if result:
+            self.watermark = max(self.watermark, max(_timed_mid(w) for w in result))
+            self.committed = (self.committed + result)[-12:]
+        return result
+
+    def accept(self, words, start, end, *, final=False):
+        if end < start:
+            raise ValueError("Invalid audio interval")
+        # Remove already confirmed audio, including small timestamp jitter.
+        fresh = [w for w in words if _timed_mid(w) > self.watermark]
+        if self.committed:
+            # Last confirmed word anchor: use only matching text at the same
+            # acoustic time, never global text deduplication.
+            anchors = [(i, w) for i, w in enumerate(words)
+                       for old in self.committed[-4:]
+                       if _timed_key(w) and _timed_key(w) == _timed_key(old)
+                       and abs(_timed_mid(w) - _timed_mid(old)) <= 0.25
+                       and abs(w[0] - old[0]) <= 0.32]
+            if anchors:
+                index = max(i for i, _ in anchors)
+                fresh = [w for w in words[index + 1:] if _timed_mid(w) > self.watermark - 0.12]
+        old = self.pending
+        if old and self.last_end is not None:
+            overlap = [w for w in fresh if _timed_mid(w) <= self.last_end + 0.05]
+            following = [w for w in fresh if _timed_mid(w) > self.last_end + 0.05]
+            # Find a stable two-word anchor inside the uncommitted tail.
+            seam = None
+            for i in range(len(old) - 1):
+                for j in range(len(fresh) - 1):
+                    if all(_timed_key(old[i+k]) and _timed_key(old[i+k]) == _timed_key(fresh[j+k])
+                           and abs(_timed_mid(old[i+k]) - _timed_mid(fresh[j+k])) <= 0.38
+                           for k in (0, 1)):
+                        seam = (i, j)
+                        break
+                if seam is not None:
+                    break
+            if seam is not None:
+                i, j = seam
+                # New decode may recover words omitted before the anchor.
+                # Keep old prefix only if the new decode has no corresponding
+                # time coverage. Otherwise let the newer window supply it.
+                recovered = fresh[:j]
+                prefix = old[:i]
+                if recovered and prefix:
+                    if (recovered[0][0] <= prefix[0][0] + 0.22
+                            and _timed_confidence(recovered) >= _timed_confidence(prefix) - 0.12):
+                        prefix = recovered
+                elif recovered:
+                    prefix = recovered
+                fresh = prefix + fresh[j:]
+                self.reconciled += 1
+            else:
+                # No lexical anchor: compare overlap alternatives, not
+                # individual spelling replacements. Preserve an older tail
+                # when the newer decode omitted most of it or is less reliable.
+                covered = bool(overlap and
+                               overlap[0][0] <= old[0][0] + 0.32 and
+                               overlap[-1][1] >= old[-1][1] - 0.35 and
+                               len(overlap) >= max(1, len(old) * 0.55))
+                if not covered or _timed_confidence(overlap) + 0.12 < _timed_confidence(old):
+                    # Avoid emitting a new word which overlaps a retained old
+                    # word; keep genuine later repetitions at distinct times.
+                    edge = old[-1][1]
+                    fresh = old + [w for w in following if _timed_mid(w) >= edge - 0.06]
+                self.reconciled += 1
+        cutoff = end if final else end - TIMED_HOLD_SECONDS
+        committed = [w for w in fresh if _timed_mid(w) <= cutoff]
+        self.pending = [w for w in fresh if _timed_mid(w) > cutoff]
+        self.last_end = end
+        # Watermark represents committed audio, not just recognized tokens.
+        # Keep a little tolerance when no words were recognized near cutoff.
+        if committed:
+            self.watermark = max(self.watermark, max(_timed_mid(w) for w in committed))
+            self.committed = (self.committed + committed)[-12:]
+        return committed
+
+
+class TimedSentenceBuffer:
+    """Assemble only committed words; keep incomplete thoughts across blocks."""
+    TERMINAL = re.compile(r"[.!?][\"'”’)\]]*$")
+
+    def __init__(self, seconds):
+        self.max_age = max(12.0, 2.8 * seconds)
+        self.max_chars = 320
+        self.reset()
+
+    def reset(self):
+        self.words = []
+        self.text = ""
+        self.language = "en"
+
+    def flush(self):
+        text = self.text.strip()
+        self.reset()
+        return (text, "en") if text else None
+
+    def add_words(self, words, *, final=False):
+        self.words.extend(words)
+        results = []
+        # Decoder punctuation at the very end of a window can be premature.
+        # Confirm it only when later speech exists, or the stream is flushed.
+        while self.words:
+            split = None
+            for i, word in enumerate(self.words):
+                token = word[2].strip()
+                terminal = self.TERMINAL.search(token)
+                if terminal and not re.fullmatch(r"(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|[A-Z])\.", token, re.I):
+                    if i < len(self.words) - 1 or final:
+                        split = i + 1
+                        break
+                if i >= 1 and (word[1] - self.words[0][0] >= self.max_age
+                              or len(_timed_text(self.words[:i+1])) >= self.max_chars):
+                    split = i + 1
+                    break
+            if split is None:
+                break
+            text = _timed_text(self.words[:split])
+            self.words = self.words[split:]
+            if text:
+                results.append((text, "en"))
+        self.text = _timed_text(self.words)
+        if final:
+            item = self.flush()
+            if item:
+                results.append(item)
+        return results
+
+
+def decode_timed_window(model, audio, offset, *, beam=5, retry_allowed=lambda: False):
+    """Decode the same audio again only if low confidence and spare capacity."""
+    started = time.monotonic()
+    duration = len(audio) / 16000
+    def decode(size):
+        segments, _ = model.transcribe(
+            audio, language="en", beam_size=size, best_of=1, temperature=0,
+            initial_prompt=None, without_timestamps=False, word_timestamps=True,
+            condition_on_previous_text=False, vad_filter=False,
+        )
+        return timed_words(list(segments), offset, duration)
+    words, approximate = decode(beam)
+    retried = False
+    if (len(words) >= 2 and _timed_confidence(words) < 0.55
+            and time.monotonic() - started < 2.0 and retry_allowed()):
+        retried = True
+        alternative, alternate_approx = decode(min(8, max(5, beam + 2)))
+        if (alternative and len(alternative) >= len(words) * 0.7
+                and alternative[0][0] <= words[0][0] + 0.35
+                and alternative[-1][1] >= words[-1][1] - 0.35
+                and _timed_confidence(alternative) >= _timed_confidence(words) + 0.1):
+            words, approximate = alternative, alternate_approx
+    return words, approximate, retried
+
+
 class PendingPreview:
     """One replaceable draft; final translations always take precedence.
 
@@ -2367,7 +2611,14 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     recognition_done = threading.Event()
     abort = threading.Event()
     skipped = [0]
-    assembler = SentenceBuffer(interval_seconds) if quality_mode else None
+    timed_mode = quality_mode and quality_priority and language == "en" and supports_timed_recognition(model)
+    timeline = TimedTranscript() if timed_mode else None
+    assembler = (TimedSentenceBuffer(interval_seconds) if timed_mode else
+                 SentenceBuffer(interval_seconds) if quality_mode else None)
+    last_audio_end = None
+    last_retry_at = float("-inf")
+    alignment_fallbacks = 0
+    recognition_retries = 0
     seen_skipped = 0
     recent_transcript = ""
     last_recognized_audio_text = ""
@@ -2376,8 +2627,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     preview = PendingPreview(emit_preview) if emit_preview is not None and assembler else None
     context_epoch = 0
 
-    def queue_audio(block, rate, cut_mid_speech):
-        item = (time.monotonic(), block, rate, cut_mid_speech)
+    def queue_audio(block, rate, cut_mid_speech, audio_end, new_start, final=False):
+        item = (time.monotonic(), block, rate, cut_mid_speech, audio_end, new_start, final)
         try:
             pending.put_nowait(item)
         except queue.Full:
@@ -2399,6 +2650,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             parts = []
             overlap_tail = np.empty(0, dtype=np.float32)
             count = 0
+            sample_clock = 0
             quiet_samples = 0
             target_samples = rate * interval_seconds
             meter_power = 0.0
@@ -2422,6 +2674,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     last_meter_at = now
                 parts.append(samples)
                 count += samples.size
+                sample_clock += samples.size
                 if float(np.sqrt(np.mean(samples * samples))) < 0.0015:
                     quiet_samples += samples.size
                 else:
@@ -2432,17 +2685,20 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     continue
                 block = np.concatenate(parts)
                 block, overlap_tail = add_audio_context(
-                    block, overlap_tail, rate, quality_mode
+                    block, overlap_tail, rate, quality_mode,
+                    overlap_seconds=TIMED_OVERLAP_SECONDS if timed_mode else QUALITY_OVERLAP_SECONDS
                 )
                 cut_mid_speech = quality_mode and quiet_samples < int(rate * 0.28)
+                new_start = (sample_clock - count) / rate
                 parts = []
                 count = 0
                 quiet_samples = 0
-                queue_audio(block, rate, cut_mid_speech)
+                queue_audio(block, rate, cut_mid_speech, sample_clock / rate, new_start)
             if parts and not abort.is_set():
                 # The last few seconds may be shorter than a live audio block.
-                block, _ = add_audio_context(np.concatenate(parts), overlap_tail, rate, quality_mode)
-                queue_audio(block, rate, False)
+                block, _ = add_audio_context(np.concatenate(parts), overlap_tail, rate, quality_mode,
+                    overlap_seconds=TIMED_OVERLAP_SECONDS if timed_mode else QUALITY_OVERLAP_SECONDS)
+                queue_audio(block, rate, False, sample_clock / rate, (sample_clock-count)/rate, True)
         except Exception as exc:
             emit_status(f"오디오 캡처 오류: {exc}")
         finally:
@@ -2480,6 +2736,12 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 f"번역 대기열 초과 · 오래된 번역 {translated_dropped[0]}개 생략 "
                 f"(원문 인식은 계속 진행)"
             )
+
+    def deliver_timed(items, captured_at, asr_seconds):
+        for text, lang in items:
+            emit_original(text)
+            for turn in (split_dialogue_units(text) if split_dialogue else [text]):
+                deliver(turn, lang, captured_at, asr_seconds)
 
     def translation_worker():
         previous_domain = ""
@@ -2564,7 +2826,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     try:
         while not abort.is_set():
             try:
-                captured_at, samples, rate, cut_mid_speech = pending.get(timeout=0.2)
+                captured_at, samples, rate, cut_mid_speech, audio_end, new_start, final_audio = pending.get(timeout=0.2)
             except queue.Empty:
                 if capture_done.is_set() and pending.empty():
                     break
@@ -2575,6 +2837,53 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     elif now - stop_wait_started >= 2:
                         emit_status("오디오 장치 응답이 늦어 이미 수집된 내용까지만 처리합니다.")
                         break
+                continue
+            if timed_mode:
+                # Determine discontinuity from the actual dequeued sample clock,
+                # not a producer counter that may already include a future drop.
+                if last_audio_end is not None and new_start > last_audio_end + 0.02:
+                    deliver_timed(assembler.add_words(timeline.flush(), final=True), captured_at, 0)
+                    timeline.reset()
+                    context_epoch += 1
+                    emit_status("음성 구간 누락 감지 · 문맥을 초기화했습니다.")
+                last_audio_end = audio_end
+                if not samples.size:
+                    continue
+                before = time.monotonic()
+                audio_start = audio_end - len(samples) / rate
+                audio = resample_poly(samples, 16000, rate).astype(np.float32)
+                if float(np.sqrt(np.mean(audio * audio))) < 0.0005:
+                    deliver_timed(assembler.add_words(timeline.flush(), final=True), captured_at, 0)
+                    timeline.reset()
+                    context_epoch += 1
+                    if preview is not None:
+                        preview.invalidate()
+                    continue
+                emit_status(f"시간 기반 음성 인식 중 · 대기 {pending.qsize()}개")
+                words, approximate, retried = decode_timed_window(
+                    model, audio, audio_start, beam=choose_asr_beam_size(True, pending.qsize()),
+                    retry_allowed=lambda: (pending.empty() and translation_pending.empty()
+                                           and not stop_event.is_set()
+                                           and time.monotonic() - last_retry_at >= 15
+                                           and time.monotonic() - captured_at < 2 * interval_seconds))
+                alignment_fallbacks += approximate
+                if retried:
+                    recognition_retries += 1
+                    last_retry_at = time.monotonic()
+                if abort.is_set():
+                    break
+                elapsed = time.monotonic() - before
+                stable = timeline.accept(words, audio_start, audio_end, final=final_audio)
+                items = assembler.add_words(stable, final=final_audio)
+                deliver_timed(items, captured_at, elapsed)
+                # Avoid spending CPU translating unstable drafts on the new
+                # path. They are still present in the bounded audio/text buffer.
+                if preview is not None:
+                    preview.invalidate()
+                emit_status(f"시간 기반 인식 {elapsed:.1f}초 · 음성 대기 {pending.qsize()}개 · "
+                            f"번역 대기 {translation_pending.qsize()}개 · "
+                            f"재인식 {recognition_retries}회 · 구간 정렬 {alignment_fallbacks}회 · "
+                            f"음성 누락 {skipped[0]}개 · 번역 누락 {translated_dropped[0]}개")
                 continue
             # A skipped audio chunk is a discontinuity: don't join text across it.
             if skipped[0] != seen_skipped:
@@ -2686,7 +2995,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                         preview.invalidate()
             else:
                 deliver(original, source_lang, captured_at, asr_seconds)
-        if assembler and not abort.is_set():
+        if timed_mode and not abort.is_set():
+            deliver_timed(assembler.add_words(timeline.flush(), final=True), time.monotonic(), 0)
+        elif assembler and not abort.is_set():
             item = assembler.flush()
             if item:
                 text, source_lang = item
