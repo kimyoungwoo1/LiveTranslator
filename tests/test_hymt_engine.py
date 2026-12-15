@@ -75,6 +75,35 @@ class HyMT2Tests(unittest.TestCase):
             self.assertEqual(self.mod._hym_runtime_asset("Hy-MT3"), self.mod.HYM3_PINNED_WIN_CPU)
             query.assert_not_called()
 
+    def test_hym3_profiles_keep_prior_utterances_out(self):
+        source = "Please check the API endpoint."
+        backend = self.mod.HyMT2Backend("unused", model_version="Hy-MT3")
+        with mock.patch.object(backend, "translate", side_effect=["A", "B", "C"]) as translate:
+            results = backend.compare_translation_profiles([(source, "en")])
+        self.assertEqual([row["profile"] for row in results], ["previous", "basic", "style"])
+        self.assertEqual([call.args[0] for call in translate.call_args_list], [source]*3)
+        prompt = self.mod._build_hym3_prompt(source, "en", domain="business")
+        self.assertIn("Context: business or purchasing conversation.", prompt)
+        self.assertIn("Reference the following translations:", prompt)
+        self.assertTrue(prompt.endswith(source))
+        self.assertNotIn("Context:", self.mod._build_hym3_prompt(source, "en", domain="unknown"))
+
+    def test_hym3_review_is_optional_and_preserves_numbers(self):
+        backend = self.mod.HyMT2Backend("unused", model_version="Hy-MT3")
+        source = "Could you extend it to 60 days?"
+        original = "당신이 60일로 연장해 주실 수 있나요?"
+        revised = "60일로 연장해 주실 수 있나요?"
+        with mock.patch.object(backend, "translate", side_effect=[original, revised]) as translate:
+            self.assertEqual(backend.translate_final(source, "en", can_review=lambda: True), revised)
+            self.assertEqual(translate.call_count, 2)
+        with mock.patch.object(backend, "translate", return_value=original) as translate:
+            self.assertEqual(backend.translate_final(source, "en"), original)
+            self.assertEqual(translate.call_count, 1)
+        self.assertEqual(self.mod._prefer_review(source, original, "90일로 연장해 주실 수 있나요?"), original)
+        self.assertEqual(self.mod._prefer_review(source, original, "60일로 연장해 드릴 수 없어요."), original)
+        with mock.patch.object(backend, "translate", side_effect=[original, RuntimeError("timeout")]):
+            self.assertEqual(backend.translate_final(source, "en", can_review=lambda: True), original)
+
     def test_hym3_installer_ignores_latest_release_without_cpu_assets(self):
         with mock.patch.object(self.mod, "_hym_json",
                                return_value={"tag_name": "v1.1.1", "assets": []}) as query:
