@@ -3540,10 +3540,6 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 capture_done.set()
 
     def deliver(text, source_lang, captured_at, asr_seconds):
-        for part, detected in caption_parts(text, source_lang, mixed):
-            enqueue(part, detected, captured_at, asr_seconds)
-
-    def enqueue(text, source_lang, captured_at, asr_seconds):
         """Queue one finished sentence without blocking speech recognition."""
         if abort.is_set() or not text.strip():
             return
@@ -3551,22 +3547,23 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             preview.invalidate()
         if not timed_mode and block_turn is not None:
             text = SpeechTurn(text, *block_turn)
-        task = (text, source_lang, captured_at, asr_seconds, context_epoch)
-        try:
-            translation_pending.put_nowait(task)
-        except queue.Full:
-            # Never hold the ASR thread waiting on text translation.
-            # Drop the oldest *translation* task, not the captured audio.
+        for part, detected in caption_parts(text, source_lang, mixed):
+            task = (part, detected, captured_at, asr_seconds, context_epoch)
             try:
-                translation_pending.get_nowait()
-                translated_dropped[0] += 1
-            except queue.Empty:
-                pass
-            translation_pending.put_nowait(task)
-            emit_status(
-                f"번역 대기열 초과 · 오래된 번역 {translated_dropped[0]}개 생략 "
-                f"(원문 인식은 계속 진행)"
-            )
+                translation_pending.put_nowait(task)
+            except queue.Full:
+                # Never hold the ASR thread waiting on text translation.
+                # Drop the oldest *translation* task, not the captured audio.
+                try:
+                    translation_pending.get_nowait()
+                    translated_dropped[0] += 1
+                except queue.Empty:
+                    pass
+                translation_pending.put_nowait(task)
+                emit_status(
+                    f"번역 대기열 초과 · 오래된 번역 {translated_dropped[0]}개 생략 "
+                    f"(원문 인식은 계속 진행)"
+                )
 
     names = set()
     last_turn = None

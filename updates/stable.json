@@ -9,7 +9,7 @@
     },
     "streaming_pipeline.py": {
       "path": "updates/v0.10.1/streaming_pipeline.py",
-      "git_sha1": "37cf197f69ccd4c27f644e2c70dd2f92ece1fa78"
+      "git_sha1": "c2de20e5897ab1c2a136ff790284f1651f3a4056"
     }
   }
 }
