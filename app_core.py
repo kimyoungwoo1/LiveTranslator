@@ -261,6 +261,14 @@ class Conversation:
         ttk.Button(row, text="전체 보기", command=self.show_all, style="LT.TButton").pack(side="left")
         ttk.Button(row,text="화자 관리",command=self.manage,style="LT.TButton").pack(side="left",padx=4)
         ttk.Checkbutton(row,text="좌우 배치",variable=self.sides,command=self.refresh).pack(side="left")
+        self.original_visible = tk.BooleanVar(value=settings.get("show_source", True))
+        self.details = tk.BooleanVar(value=False)
+        options = ttk.Frame(parent, style="LTCard.TFrame", padding=(8, 2))
+        options.pack(fill="x")
+        ttk.Checkbutton(options,text="원문 표시 (Ctrl+O)",variable=self.original_visible,
+                        command=self.refresh).pack(side="left")
+        ttk.Checkbutton(options,text="화자 신뢰도",variable=self.details,
+                        command=self.refresh).pack(side="left",padx=10)
         self.count = ttk.Label(row, style="LTCardMuted.TLabel")
         self.count.pack(side="right")
         self.pending = ttk.Label(parent, text="화자는 음성으로 추정합니다 · 영어 품질 우선 권장",
@@ -279,8 +287,8 @@ class Conversation:
         self.box.tag_configure("source", foreground="#b6c6dc", font=("Malgun Gothic", 10), spacing1=3)
         self.box.tag_configure("target", spacing3=6)
         self.box.tag_configure("warning", foreground="#ffc779", font=("Malgun Gothic", 10))
-        self.box.tag_configure("right", justify="right", lmargin1=80, lmargin2=80)
-        self.box.tag_configure("left", justify="left", rmargin=80)
+        self.box.tag_configure("right", background="#19394a", rmargin=12, justify="right", lmargin1=80, lmargin2=80)
+        self.box.tag_configure("left", background="#1e304c", lmargin1=12, lmargin2=12, justify="left", rmargin=80)
         self.box.bind("<Double-Button-1>",self.edit)
         self.reset()
         self.filter.trace_add("write", self.refresh)
@@ -296,11 +304,18 @@ class Conversation:
         self.show_all()
         self.refresh()
 
+    def toggle_original(self, event=None):
+        self.original_visible.set(not self.original_visible.get())
+        self.refresh()
+        return "break"
+
     def show_all(self):
         self.query.set("")
         self.filter.set("전체")
 
     def label(self, key):
+        if key == "N":
+            return self.names.get(key, "내레이션 (추정)")
         base = "화자 " + key if key != "?" else "미확인"
         suffix = self.names.get(key, "")
         return base + (" · " + suffix + (" (추정)" if key in self.auto else "") if suffix else "")
@@ -369,6 +384,20 @@ class Conversation:
 
     def resolve_neighbors(self):
         modified = False
+        if len(self.rows) >= 2:
+            prior, current = self.rows[-2:]
+            i = len(self.rows)-2
+            if (i not in self.fixed and prior[0]=="?" and current[0] not in ("?", "N")
+                    and prior[2] is not None and current[1] is not None
+                    and -.2 <= current[1]-prior[2] <= 1.8):
+                greeting = re.fullmatch(r"(?i)(?:hello|hi|hey)(?:,? [a-z]+)?[?!.]?",prior[3])
+                intro = self.conf[-1]=="자기소개" or re.search(r"(?i) speaking\b|^it's .+ here\b|^my name is ",current[3])
+                thanks = re.fullmatch(r"(?i)thanks|thank you",prior[3].strip(".!"))
+                follow = re.match(r"(?i)I(?:'ll| will| appreciate| can)\b",current[3])
+                if (greeting and intro) or (thanks and follow):
+                    self.rows[i] = (current[0],*prior[1:])
+                    self.conf[i] = "문맥 추정"
+                    modified = True
         for i in range(max(1,len(self.rows)-3),len(self.rows)-1):
             a,b,c = self.rows[i-1:i+2]
             if i in self.fixed or b[0] != "?" or a[0] == "?" or a[0] != c[0]:
@@ -493,6 +522,8 @@ class Conversation:
             self.partial = value
             self.draft_ko = ""
         elif kind == "draft":
+            if value == self.draft_ko:
+                return
             self.draft_ko = value if self.partial else ""
             if self.draft_ko:
                 self.last_draft = (self.partial, value)
@@ -529,11 +560,13 @@ class Conversation:
                 continue
             self.box.insert("end", "●  "+self.label(key)+"    "+self.stamp(turn.start)+"   · 번역 중\n",
                             ("pending_caption",key))
-            self.box.insert("end", str(turn)+"\n", ("pending_caption","source"))
+            if self.original_visible.get() or getattr(turn,"source_lang","")=="ko":
+                self.box.insert("end", str(turn)+"\n", ("pending_caption","source"))
             if getattr(turn,"draft_ko",""):
                 self.box.insert("end", "임시 번역  "+turn.draft_ko+"\n", ("pending_caption","target"))
         if self.partial and self.matches(("?",None,None,self.partial,"","")):
-            self.box.insert("end", "인식 중  "+self.partial+"\n", ("pending_caption","source"))
+            shown = self.partial if self.original_visible.get() or re.search("[가-힣]",self.partial) else "…"
+            self.box.insert("end", "인식 중  "+shown+"\n", ("pending_caption","source"))
             if self.draft_ko and self.draft_ko != self.partial:
                 self.box.insert("end", "임시 번역  "+self.draft_ko+"\n", ("pending_caption","target"))
         self.box.configure(state="disabled")
@@ -548,6 +581,15 @@ class Conversation:
         key = self.alias.get(key,key)
         start = getattr(source, "start", None)
         end = getattr(source, "end", start)
+        prev = self.rows[-1] if self.rows else None
+        near = prev and prev[2] is not None and start is not None and -.2 <= start-prev[2] <= 2
+        inferred = None
+        if re.match(r"(?i)^(?:this (?:recording|program|episode) (?:is from|was produced by)|you are listening to)\b",source) or (
+                prev and prev[0]=="N" and start is not None and prev[2] is not None and 0 <= start-prev[2] <= 5
+                and re.match(r"(?i)^(?:to find|visit |for more|www\.|to learn)",source)):
+            key, inferred = "N", "안내 문구"
+        elif key=="?" and near and prev[0] not in ("?","N") and re.fullmatch(r"(?i)(?:goodbye|bye|bye bye)[.!]?",source) and re.match(r"(?i)^(?:you too|same to you)\b",prev[3]):
+            key, inferred = prev[0], "문맥 추정"
         if key not in self.seen:
             self.seen.append(key)
             self.choices.configure(values=["전체"] + ["화자 "+k if k != "?" else "미확인 ?" for k in sorted(self.seen)])
@@ -570,7 +612,7 @@ class Conversation:
             warning, target = "", translation
         row = (key, start, end, str(source), target, warning)
         self.rows.append(row)
-        self.conf.append(getattr(source,"confidence","추정" if key!="?" else "미확인"))
+        self.conf.append(inferred or getattr(source,"confidence","추정" if key!="?" else "미확인"))
         if self.resolve_neighbors() or renamed:
             self.changed()
         elif self.matches(row):
@@ -598,14 +640,15 @@ class Conversation:
         begin = self.box.index("end-1c")
         key, start, end, source, target, warning = row
         prev = self.previous
+        detail = " · "+self.conf[index] if self.details.get() and self.conf[index]!="미확인" else ""
         if not (prev and key != "?" and prev[0] == key and start is not None
-                and prev[2] is not None and 0 <= start-prev[2] <= 3):
-            self.box.insert("end", "●  " + self.label(key) + "    " + self.stamp(start) + "   · " + self.conf[index] + "\n", (key,))
-        else:
-            self.box.insert("end", self.stamp(start) + " · " + self.conf[index] + "   ", ("source",))
+                and prev[2] is not None and -.2 <= start-prev[2] <= 4):
+            self.box.insert("end", "●  " + self.label(key) + "    " + self.stamp(start) + detail + "\n", (key,))
+        elif self.details.get():
+            self.box.insert("end", self.stamp(start) + detail + "   ", ("source",))
         if source == target and re.search("[가-힣]",source):
             self.box.insert("end", "한국어 원문  ", ("source",))
-        else:
+        elif self.original_visible.get() or warning:
             self.box.insert("end", source+"\n", ("source",))
         if warning:
             self.box.insert("end", warning+"\n", ("warning",))
@@ -701,10 +744,10 @@ class App:
 
     def persist(self):
         if hasattr(self,"conversation"):
-            self.settings.update(speaker_limit=self.conversation.limit.get(), speaker_ai=self.conversation.ai.get(),
+            self.settings.update(show_source=self.conversation.original_visible.get(),speaker_limit=self.conversation.limit.get(), speaker_ai=self.conversation.ai.get(),
                                  speaker_sides=self.conversation.sides.get())
         SETTINGS.write_text(json.dumps({
-            **{k:v for k,v in self.settings.items() if k in ("speaker_limit","speaker_ai","speaker_sides")},
+            **{k:v for k,v in self.settings.items() if k in ("speaker_limit","speaker_ai","speaker_sides","show_source")},
             "meeting_mode": self.meeting_mode.get() if hasattr(self, "meeting_mode") else self.settings.get("meeting_mode", "비즈니스"),
             "user_terms": self.settings.get("user_terms", {}),
             "refine": self.refine.get() if hasattr(self,"refine") else True,
@@ -1113,6 +1156,7 @@ class App:
         page = ttk.Frame(views, style="LTCard.TFrame")
         views.add(page, text="  화자별 대화  ")
         self.conversation = Conversation(page, colors, self)
+        self.root.bind("<Control-o>",self.conversation.toggle_original,add="+")
         transcript = ttk.Panedwindow(views, orient="vertical")
         views.add(transcript, text="  원문 / 번역 분할  ")
         self.transcript_splitter = transcript
