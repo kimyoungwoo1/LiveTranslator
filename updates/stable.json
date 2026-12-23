@@ -1,14 +1,14 @@
 {
-  "version": "0.12.0",
+  "version": "0.12.1",
   "min_bootstrap": "0.6.0",
-  "notes": "로컬 번역 중 한국어 임시 자막 표시, 별도 설정 창과 설치 탭, 자기소개 화자 구분 및 업무 대화 문장 처리 개선",
+  "notes": "설정을 메인 화면 안의 팝업으로 변경했습니다. Esc로 닫기, 탭 유지, 창 크기 자동 조절을 지원합니다.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.12.0/app_core.py",
-      "git_sha1": "d52cf6d3ff7df24253366a11f00857b342baf358"
+      "path": "updates/v0.12.1/app_core.py",
+      "git_sha1": "ce6a9dd1c5099b6a2d2b32bbeaa90d67cd3e1d1f"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.12.0/streaming_pipeline.py",
+      "path": "updates/v0.12.1/streaming_pipeline.py",
       "git_sha1": "c2785b1947825364b59f65a2e5b5abf1447e6a08"
     }
   }
