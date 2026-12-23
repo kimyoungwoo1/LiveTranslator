@@ -1,15 +1,15 @@
 {
-  "version": "0.11.0",
+  "version": "0.12.0",
   "min_bootstrap": "0.6.0",
-  "notes": "인식 중·번역 중 자막을 먼저 표시하고 확정 결과로 교체합니다. Hy-MT 종료 후 화자별 최종 번역, 발화 문맥·이름·비즈니스 표현 및 긴 문장 처리 개선.",
+  "notes": "로컬 번역 중 한국어 임시 자막 표시, 별도 설정 창과 설치 탭, 자기소개 화자 구분 및 업무 대화 문장 처리 개선",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.11.0/app_core.py",
-      "git_sha1": "944381279c9137518fc67713a0ca5cb1fe6275fd"
+      "path": "updates/v0.12.0/app_core.py",
+      "git_sha1": "d52cf6d3ff7df24253366a11f00857b342baf358"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.11.0/streaming_pipeline.py",
-      "git_sha1": "249aa2d35f7de678dd4382d3c1a53be83b2bb527"
+      "path": "updates/v0.12.0/streaming_pipeline.py",
+      "git_sha1": "c2785b1947825364b59f65a2e5b5abf1447e6a08"
     }
   }
 }

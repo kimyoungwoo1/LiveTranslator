@@ -287,6 +287,8 @@ class Conversation:
         self.query.trace_add("write", self.refresh)
 
     def reset(self):
+        self.last_draft = None
+        self.draft_ko = ""
         self.queued, self.partial, self.languages = {}, "", {}
         self.conf, self.fixed, self.alias = [], set(), {}
         self.rows, self.names, self.auto, self.seen = [], {}, set(), []
@@ -480,13 +482,31 @@ class Conversation:
 
     def clear_drafts(self):
         self.queued = {}
-        self.partial = ""
+        self.last_draft = None
+        self.partial = self.draft_ko = ""
         self.render_drafts()
 
     def stage(self, kind, value):
         if kind == "partial":
+            if value:
+                self.last_draft = None
             self.partial = value
+            self.draft_ko = ""
+        elif kind == "draft":
+            self.draft_ko = value if self.partial else ""
+            if self.draft_ko:
+                self.last_draft = (self.partial, value)
+
+        elif kind == "progress":
+            key, ko = value
+            if key in self.queued:
+                self.queued[key].draft_ko = ko
         elif kind == "queued":
+            if self.last_draft:
+                prefix, ko = self.last_draft
+                if (str(value).casefold().rstrip(".!?")+" ").startswith(prefix.casefold().rstrip(".!?")+" "):
+                    value.draft_ko = ko
+                self.last_draft = None
             self.queued[value.caption_id] = value
         elif kind == "dropped":
             self.queued.pop(value.caption_id, None)
@@ -510,8 +530,12 @@ class Conversation:
             self.box.insert("end", "●  "+self.label(key)+"    "+self.stamp(turn.start)+"   · 번역 중\n",
                             ("pending_caption",key))
             self.box.insert("end", str(turn)+"\n", ("pending_caption","source"))
+            if getattr(turn,"draft_ko",""):
+                self.box.insert("end", "임시 번역  "+turn.draft_ko+"\n", ("pending_caption","target"))
         if self.partial and self.matches(("?",None,None,self.partial,"","")):
             self.box.insert("end", "인식 중  "+self.partial+"\n", ("pending_caption","source"))
+            if self.draft_ko and self.draft_ko != self.partial:
+                self.box.insert("end", "임시 번역  "+self.draft_ko+"\n", ("pending_caption","target"))
         self.box.configure(state="disabled")
         if follow:
             self.box.see("end")
@@ -527,7 +551,9 @@ class Conversation:
         if key not in self.seen:
             self.seen.append(key)
             self.choices.configure(values=["전체"] + ["화자 "+k if k != "?" else "미확인 ?" for k in sorted(self.seen)])
-        intro = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", source)
+        intro_source = re.sub(r"^(?:(?:Hi|Hello) )?[A-Z][a-z]+, (?=[Ii]t['’]s [A-Z][a-z]+ (?:here|from) )", "", source)
+        intro_source = re.sub(r"^[Ii]t['’]s ", "It's ", intro_source)
+        intro = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", intro_source)
         renamed = False
         if intro and key != "?":
             same = next((k for k,name in self.names.items() if name == (intro[1] or intro[2]) and k not in self.alias), None)
@@ -792,8 +818,19 @@ class App:
                                    padx=14, pady=8, bd=0)
         self.live_label.pack(side="right", pady=(8, 0))
 
+        win = self.settings_window = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("LiveTranslator   ·   설정")
+        win.transient(self.root)
+        win.protocol("WM_DELETE_WINDOW", lambda: self._set_setup_collapsed(True))
+        tabs = ttk.Notebook(win)
+        tabs.pack(fill="both", expand=True, padx=12, pady=12)
+        audio_page, engine_page, tools_page = [ttk.Frame(tabs, style="LTCard.TFrame", padding=12) for _ in range(3)]
+        for page, title in zip((audio_page, engine_page, tools_page), ("입력 및 언어", "번역 엔진", "설치 및 고급 설정")):
+            tabs.add(page, text="   "+title+"   ")
+        ttk.Button(win, text="닫기", command=lambda: self._set_setup_collapsed(True), style="LT.TButton").pack(anchor="e", padx=12, pady=(0,12))
         # Large, clickable cards are easier to distinguish than plain radios.
-        mode_card = tk.Frame(outer, bg=colors["card"], padx=14, pady=8)
+        mode_card = tk.Frame(audio_page, bg=colors["card"], padx=14, pady=8)
         mode_card.pack(fill="x", pady=(0, 9))
         mode_card.grid_columnconfigure(1, weight=1, uniform="mode")
         mode_card.grid_columnconfigure(2, weight=1, uniform="mode")
@@ -837,7 +874,7 @@ class App:
         self.mode_description = tk.StringVar()
         self._update_mode_ui()
 
-        source = tk.Frame(outer, bg=colors["card"], padx=15, pady=8)
+        source = tk.Frame(audio_page, bg=colors["card"], padx=15, pady=8)
         source.pack(fill="x", pady=(0, 9))
         heading_row = tk.Frame(source, bg=colors["card"])
         heading_row.pack(fill="x", pady=(0, 8))
@@ -891,7 +928,7 @@ class App:
 
         self._update_mode_ui()
 
-        engine_card = ttk.Frame(outer, style="LTCard.TFrame", padding=(15, 8))
+        engine_card = ttk.Frame(engine_page, style="LTCard.TFrame", padding=(15, 8))
         engine_card.pack(fill="x", pady=(0, 9))
         row = ttk.Frame(engine_card, style="LTCard.TFrame")
         row.pack(fill="x")
@@ -906,12 +943,8 @@ class App:
         self.hym_model_combo = ttk.Combobox(row, values=["Hy-MT2", "Hy-MT3"],
             textvariable=self.hym_model, state="readonly", width=10, style="LT.TCombobox")
         self.hym_model_combo.pack(side="left", padx=(12, 0))
-        self.engine_tools_visible = False
-        self.engine_tools_toggle = ttk.Button(
-            engine_card, text="설치 / 고급 설정 펼치기 ▾",
-            command=self.toggle_engine_tools, style="LT.TButton")
-        self.engine_tools_toggle.pack(anchor="w", pady=(6, 0))
-        tools = ttk.Frame(engine_card, style="LTCard.TFrame")
+        tools = ttk.Frame(tools_page, style="LTCard.TFrame")
+        tools.pack(fill="x")
         self.engine_tools_frame = tools
         asr_row = ttk.Frame(tools, style="LTCard.TFrame")
         asr_row.pack(fill="x", pady=(7, 6))
@@ -932,19 +965,30 @@ class App:
             style="LTCardMuted.TLabel"
         ).pack(side="left")
 
+        def tool_row(title):
+            line = ttk.Frame(tools, style="LTCard.TFrame")
+            line.pack(fill="x", pady=8)
+            ttk.Label(line, text=title, width=16, style="LTCardMuted.TLabel").pack(side="left")
+            return line
+        local = tool_row("Hy-MT")
+        ttk.Combobox(local, values=["Hy-MT2","Hy-MT3"], textvariable=self.hym_model,
+                     state="readonly", width=10, style="LT.TCombobox").pack(side="left", padx=(0,8))
+        packs = tool_row("Argos")
+        cloud = tool_row("Google Cloud")
+        checks = tool_row("진단")
         self.hym_install_btn = ttk.Button(
-            tools, text="선택 모델 설치", command=self.install_hymt, style="LT.TButton"
+            local, text="선택 모델 설치", command=self.install_hymt, style="LT.TButton"
         )
         self.hym_install_btn.pack(side="left", padx=(0, 6))
-        ttk.Button(tools, text="설치 오류 확인", command=self.show_hymt_install_error,
+        ttk.Button(local, text="설치 오류 확인", command=self.show_hymt_install_error,
                    style="LT.TButton").pack(side="left", padx=(0, 6))
-        ttk.Button(tools, text="llama.cpp 실행기 선택",
+        ttk.Button(local, text="llama.cpp 실행기 선택",
                    command=self.choose_hymt_server, style="LT.TButton").pack(side="left")
-        ttk.Button(tools, text="Google API 키 설정",
-                   command=self.configure_google_key, style="LT.TButton").pack(side="right")
-        ttk.Button(tools, text="번역 비교", command=self.compare_translation_profiles,
+        ttk.Button(cloud, text="Google API 키 설정",
+                   command=self.configure_google_key, style="LT.TButton").pack(side="left")
+        ttk.Button(checks, text="번역 비교", command=self.compare_translation_profiles,
                    style="LT.TButton").pack(side="left", padx=(6, 0))
-        ttk.Button(tools, text="음성 품질 검사", command=self.run_audio_quality_check,
+        ttk.Button(checks, text="음성 품질 검사", command=self.run_audio_quality_check,
                    style="LT.TButton").pack(side="left", padx=(6, 0))
         meeting_row = ttk.Frame(engine_card, style="LTCard.TFrame")
         meeting_row.pack(fill="x")
@@ -958,17 +1002,17 @@ class App:
                    style="LT.TButton").pack(side="left", pady=4)
         ttk.Checkbutton(meeting_row,text="종료 후 재번역",variable=self.refine,command=self.persist).pack(side="left",padx=6)
         self.engine_hint_label = ttk.Label(
-            engine_card,
+            tools_page, wraplength=650,
             text="Hy-MT2 / Hy-MT3 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
                  "Google Cloud는 API 요금 및 외부 텍스트 전송이 발생할 수 있습니다.",
             style="LTCardMuted.TLabel")
 
-        self.setup_panels = (mode_card, source, engine_card)
-        self.setup_collapsed = False
+        self.engine_hint_label.pack(anchor="w", pady=10)
+        self.setup_collapsed = True
         actions = ttk.Frame(outer, style="LT.TFrame")
         actions.pack(fill="x", pady=(1, 9))
         self.setup_toggle_btn = ttk.Button(
-            actions, text="설정 접기 ▴", command=self.toggle_setup_panels,
+            actions, text="설정", command=self.toggle_setup_panels,
             style="LT.TButton")
         self.setup_toggle_btn.pack(side="right", padx=(8, 0))
         self.start_btn = ttk.Button(actions, text="▶  번역 시작", command=self.start,
@@ -1005,13 +1049,13 @@ class App:
 
         footer = ttk.Frame(outer, style="LT.TFrame")
         footer.pack(side="bottom", fill="x")
-        ttk.Button(footer, text="EN 모델 설치",
+        ttk.Button(packs, text="EN 모델 설치",
                    command=lambda: self.install_pack("en"),
                    style="LT.TButton").pack(side="left", padx=(0, 5))
-        ttk.Button(footer, text="JA 모델 설치",
+        ttk.Button(packs, text="JA 모델 설치",
                    command=lambda: self.install_pack("ja"),
                    style="LT.TButton").pack(side="left", padx=(0, 5))
-        ttk.Button(footer, text="모델 진단", command=self.diagnose_models,
+        ttk.Button(checks, text="모델 진단", command=self.diagnose_models,
                    style="LT.TButton").pack(side="left")
         ttk.Button(footer, text="프로그램 종료", command=self.close,
                    style="LTDanger.TButton").pack(side="right")
@@ -1075,18 +1119,6 @@ class App:
         self.overlay.protocol("WM_DELETE_WINDOW", self.hide_overlay)
         self.overlay.withdraw()
 
-    def toggle_engine_tools(self):
-        """Fold optional installation controls to reserve caption space."""
-        self.engine_tools_visible = not self.engine_tools_visible
-        if self.engine_tools_visible:
-            self.engine_tools_frame.pack(fill="x", pady=(6, 0))
-            self.engine_hint_label.pack(anchor="w", pady=(5, 0))
-            self.engine_tools_toggle.configure(text="설치 / 고급 설정 접기 ▴")
-        else:
-            self.engine_tools_frame.pack_forget()
-            self.engine_hint_label.pack_forget()
-            self.engine_tools_toggle.configure(text="설치 / 고급 설정 펼치기 ▾")
-
     def set_live_indicator(self, state):
         if not hasattr(self, "live_label"):
             return
@@ -1126,24 +1158,17 @@ class App:
             pass
 
     def _set_setup_collapsed(self, collapsed):
-        """Recover space for subtitles without removing audio or engine controls."""
-        if not hasattr(self, "setup_panels") or not hasattr(self, "setup_toggle_btn"):
-            return
-        if self.setup_collapsed == collapsed:
+        if not hasattr(self, "settings_window"):
             return
         self.setup_collapsed = collapsed
-        for panel in self.setup_panels:
-            if collapsed:
-                panel.pack_forget()
-            else:
-                panel.pack(before=self.start_btn.master, fill="x", pady=(0, 9))
-        self.setup_toggle_btn.configure(
-            text="설정 펼치기 ▾" if collapsed else "설정 접기 ▴"
-        )
-        self.root.after_idle(self._balance_transcript_panes)
+        if collapsed:
+            self.settings_window.withdraw()
+        else:
+            self.settings_window.deiconify()
+            self.settings_window.lift()
 
     def toggle_setup_panels(self):
-        self._set_setup_collapsed(not self.setup_collapsed)
+        self._set_setup_collapsed(False)
 
     def open_transcripts_folder(self):
         """Open the saved records folder, not just its path."""
@@ -1560,6 +1585,8 @@ class App:
 
     def _show_translation_preview(self, text):
         """Replace only the provisional caption, never the confirmed history."""
+        if hasattr(self, "conversation"):
+            self.conversation.stage("draft", text)
         ranges = self.translated.tag_ranges("draft_translation")
         for index in range(len(ranges) - 2, -1, -2):
             self.translated.delete(ranges[index], ranges[index + 1])
@@ -2717,7 +2744,11 @@ class App:
                             msg.set(warning if bad else "재번역 완료 · 저장을 눌러 적용하세요.")
                 elif kind == "stage":
                     phase,value = data
+                    if phase == "partial" and self.conversation.draft_ko:
+                        self._show_translation_preview("")
                     self.conversation.stage(phase,value)
+                    if phase == "progress" and value[0] in self.conversation.queued:
+                        self.overlay_text.config(text="[임시] "+value[1])
                     if value and phase in ("partial","queued"):
                         self.overlay_text.config(text="[인식 중] "+str(value))
                 elif kind == "refined":
