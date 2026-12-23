@@ -818,17 +818,59 @@ class App:
                                    padx=14, pady=8, bd=0)
         self.live_label.pack(side="right", pady=(8, 0))
 
-        win = self.settings_window = tk.Toplevel(self.root)
-        win.withdraw()
-        win.title("LiveTranslator   ·   설정")
-        win.transient(self.root)
-        win.protocol("WM_DELETE_WINDOW", lambda: self._set_setup_collapsed(True))
+        shade = self.settings_layer = tk.Frame(self.root, bg=colors["bg"])
+        close_settings = lambda event=None: self._set_setup_collapsed(True)
+        shade.bind("<Button-1>", close_settings)
+        self.root.bind("<Escape>", lambda e: close_settings() if not self.setup_collapsed else None, add="+")
+        panel = tk.Frame(shade, bg=colors["card"], highlightthickness=1,
+                         highlightbackground=colors["border"])
+        panel.pack(fill="both", expand=True, padx=4, pady=4)
+        bar = tk.Frame(panel, bg=colors["card"])
+        bar.pack(fill="x", padx=16, pady=12)
+        tk.Label(bar, text="설정", bg=colors["card"], fg=colors["text"],
+                 font=("Malgun Gothic", 15, "bold")).pack(side="left")
+        ttk.Button(bar, text="닫기  Esc", command=close_settings, style="LT.TButton").pack(side="right")
+        viewport = tk.Canvas(panel, bg=colors["card"], highlightthickness=0)
+        xbar = ttk.Scrollbar(panel, orient="horizontal", command=viewport.xview)
+        ybar = ttk.Scrollbar(panel, orient="vertical", command=viewport.yview)
+        viewport.configure(xscrollcommand=xbar.set, yscrollcommand=ybar.set)
+        viewport.pack(fill="both", expand=True, padx=12, pady=(0,12))
+        win = tk.Frame(viewport, bg=colors["card"])
+        region = viewport.create_window(0, 0, window=win, anchor="nw")
+        def fit_settings(event):
+            width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+            for scroll, needed, side, fill in (
+                    (xbar, width > event.width, "bottom", "x"),
+                    (ybar, height > event.height, "right", "y")):
+                if needed and not scroll.winfo_manager():
+                    scroll.pack(before=viewport, side=side, fill=fill)
+                elif not needed and scroll.winfo_manager():
+                    scroll.pack_forget()
+            viewport.itemconfigure(region, width=max(width,event.width), height=max(height,event.height))
+            viewport.configure(scrollregion=viewport.bbox("all"))
+        viewport.bind("<Configure>", fit_settings)
+        def size_panel(event=None):
+            if event is not None and event.widget is not self.root:
+                return
+            if getattr(self, "setup_collapsed", True):
+                return
+            shade.place(relx=.5, rely=.5, anchor="center",
+                        width=min(self.root.winfo_width()-24, win.winfo_reqwidth()+44),
+                        height=min(self.root.winfo_height()-24, win.winfo_reqheight()+bar.winfo_reqheight()+56))
+        self._position_settings = size_panel
+        self.root.bind("<Configure>", size_panel, add="+")
+        style.configure("Settings.TNotebook", background=colors["card"], borderwidth=0)
+        style.configure("Settings.TNotebook.Tab", background=colors["field"],
+                        foreground=colors["muted"], padding=(10,8))
+        style.map("Settings.TNotebook.Tab", background=[("selected", colors["blue_hover"])],
+                  foreground=[("selected", colors["text"])])
         tabs = ttk.Notebook(win)
-        tabs.pack(fill="both", expand=True, padx=12, pady=12)
+        tabs.configure(style="Settings.TNotebook")
+        self.settings_tabs = tabs
+        tabs.pack(fill="both", expand=True)
         audio_page, engine_page, tools_page = [ttk.Frame(tabs, style="LTCard.TFrame", padding=12) for _ in range(3)]
         for page, title in zip((audio_page, engine_page, tools_page), ("입력 및 언어", "번역 엔진", "설치 및 고급 설정")):
             tabs.add(page, text="   "+title+"   ")
-        ttk.Button(win, text="닫기", command=lambda: self._set_setup_collapsed(True), style="LT.TButton").pack(anchor="e", padx=12, pady=(0,12))
         # Large, clickable cards are easier to distinguish than plain radios.
         mode_card = tk.Frame(audio_page, bg=colors["card"], padx=14, pady=8)
         mode_card.pack(fill="x", pady=(0, 9))
@@ -1158,17 +1200,19 @@ class App:
             pass
 
     def _set_setup_collapsed(self, collapsed):
-        if not hasattr(self, "settings_window"):
+        if not hasattr(self, "settings_layer") or self.setup_collapsed == collapsed:
             return
         self.setup_collapsed = collapsed
         if collapsed:
-            self.settings_window.withdraw()
+            self.settings_layer.place_forget()
+            self.setup_toggle_btn.focus_set()
         else:
-            self.settings_window.deiconify()
-            self.settings_window.lift()
+            self._position_settings()
+            self.settings_layer.lift()
+            self.settings_tabs.focus_set()
 
     def toggle_setup_panels(self):
-        self._set_setup_collapsed(False)
+        self._set_setup_collapsed(not self.setup_collapsed)
 
     def open_transcripts_folder(self):
         """Open the saved records folder, not just its path."""
