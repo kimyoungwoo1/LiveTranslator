@@ -301,6 +301,7 @@ class App:
 
     def persist(self):
         SETTINGS.write_text(json.dumps({
+            "user_terms": self.settings.get("user_terms", {}),
             "language": self.language.get(), "model": self._recognition_options()[0],
             "asr_mode": self.model.get(),
             "asr_profile": self.asr_profile.get(),
@@ -562,6 +563,8 @@ class App:
                    style="LT.TButton").pack(side="left", padx=(6, 0))
         ttk.Button(tools, text="음성 품질 검사", command=self.run_audio_quality_check,
                    style="LT.TButton").pack(side="left", padx=(6, 0))
+        ttk.Button(engine_card, text="영어 사용자 용어 사전 (Hy-MT)", command=self.edit_terms,
+                   style="LT.TButton").pack(anchor="w", pady=4)
         self.engine_hint_label = ttk.Label(
             engine_card,
             text="Hy-MT2 / Hy-MT3 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
@@ -1355,6 +1358,31 @@ class App:
             target=install_task, name="HyMT2Installer", daemon=True
         ).start()
 
+    def edit_terms(self):
+        from streaming_pipeline import parse_terms
+        dialog = tk.Toplevel(self.root)
+        dialog.title("사용자 용어 사전")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        ttk.Label(dialog, text="한 줄에 하나씩 입력하세요. 예) App Connector = 앱 커넥터\n"
+                  "영문 표기 유지 예) ZPA = ZPA   ·   다음 세션부터 적용").pack(padx=14, pady=10)
+        editor = tk.Text(dialog, width=54, height=14, wrap="none")
+        editor.pack(fill="both", expand=True, padx=14)
+        editor.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.settings.get("user_terms", {}).items()))
+
+        def save():
+            old = self.settings.get("user_terms", {})
+            try:
+                self.settings["user_terms"] = parse_terms(editor.get("1.0", "end"))
+                self.persist()
+            except (ValueError, OSError) as exc:
+                self.settings["user_terms"] = old
+                messagebox.showerror("저장 오류", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+
+        ttk.Button(dialog, text="저장", command=save).pack(pady=10)
+
     def configure_google_key(self):
         if self.running:
             messagebox.showinfo("Google API 키", "번역을 중지한 후 API 키를 설정하세요.")
@@ -1431,6 +1459,7 @@ class App:
             lines = ["원문: " + source]
             for version, folder, server_path in versions:
                 backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
+                backend.user_terms = dict(self.settings.get("user_terms", {}))
                 try:
                     backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
                     if version == "Hy-MT3" or len(versions) == 1:
@@ -1539,12 +1568,17 @@ class App:
                         continue
                     backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
                     rows = []
+                    backend.user_terms = dict(settings.get("user_terms", {}))
                     try:
                         backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
                         for i, text in enumerate(inputs, 1):
                             self.events.put(("status", f"{version} 번역 품질 검사 · {i}/{len(inputs)}"))
                             started = time.monotonic()
-                            translation = backend.translate(text, "en")
+                            if version == "Hy-MT3":
+                                translation = backend.translate_final(text, "en", can_review=lambda: True,
+                                    previous_source="\n".join(inputs[max(0, i-3):i-1])[-180:])
+                            else:
+                                translation = backend.translate(text, "en")
                             rows.append({"source": text, "korean": translation,
                                          "seconds": round(time.monotonic()-started, 3)})
                         report["translation"].append({"model": version, "rows": rows,
@@ -1806,6 +1840,7 @@ class App:
                     *hym_config(self.settings, getattr(self, "session_hym_version", "Hy-MT2")),
                     model_version=getattr(self, "session_hym_version", "Hy-MT2")
                 )
+                hy_backend.user_terms = dict(self.settings.get("user_terms", {}))
                 hy_backend.start(
                     self.stop_signal,
                     lambda msg: self.events.put(("status", msg)),

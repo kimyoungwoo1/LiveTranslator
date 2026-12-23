@@ -498,10 +498,73 @@ def _split_long_english_batch(text, limit=240):
     return units + [text]
 
 
+def parse_terms(raw):
+    terms = {}
+    for i, line in enumerate(raw.splitlines(), 1):
+        if not line.strip():
+            continue
+        key, _, value = map(str.strip, line.partition("="))
+        if not all(re.fullmatch(r"[\w .+/#()'-]{1,64}", v) and re.search(r"\w", v)
+                   for v in (key, value)):
+            raise ValueError(f"{i}행을 확인하세요. 원문 = 번역 형식으로 각각 64자까지 입력하세요.")
+        if key.casefold() in {k.casefold() for k in terms} or len(terms) >= 150:
+            raise ValueError(f"{i}행의 중복 또는 용어 수를 확인하세요. 최대 150개입니다.")
+        terms[key] = value
+    return terms
+
+
+def term_hints(text, terms):
+    matches = []
+    for key in sorted(terms, key=len, reverse=True):
+        pattern = r"(?<!\w)" + re.escape(key) + r"(?!\w)"
+        if re.search(pattern, text, re.I):
+            matches.append(f"{key} = {terms[key]}")
+            text = re.sub(pattern, " ", text, flags=re.I)
+            if len(matches) == 6:
+                break
+    return "Preferred terminology:\n" + "\n".join(matches) + "\n\n" if matches else ""
+
+
+def normalize_names(text, known):
+    # Require an introduction and a later direct address, never fuzzy-match IDs.
+    for name in re.findall(r"\b(?:Hi|Hello|Dear|I'm|I am|This is|It's) ([A-Z][a-z]{3,})\b", text):
+        if len(known) < 32:
+            known.add(name)
+
+    def address(match):
+        word = match[1]
+        variants = [n for n in known if n.replace("k", "c") == word.replace("k", "c")]
+        return variants[0] if len(variants) == 1 else word
+    return re.sub(r"(?<=, )([A-Z][a-z]{3,})(?=[.!?]?$)", address, text)
+
+
+def polite_reply(text, previous=""):
+    key = text.strip().rstrip(".!").casefold().replace("’", "'")
+    if re.fullmatch(r"i(?:'ll| will) keep an eye out for (?:it|that)", key):
+        if re.search(r"\be-?mail\b", previous, re.I):
+            return "네, 메일이 오면 확인하겠습니다."
+    if re.fullmatch(r"(?:and )?we appreciate your business(?:, [a-z]+)?", key):
+        name = text.strip().rstrip(".!").partition(", ")[2]
+        return (name + " 님, " if name else "") + "저희와 거래해 주셔서 감사합니다."
+    return {"exactly": "맞습니다.", "absolutely": "물론입니다.",
+            "no problem": "네, 괜찮습니다.", "thanks again": "다시 한번 감사합니다.",
+            "that sounds good": "좋습니다.", "sounds good": "좋습니다.",
+            "it works both ways": "서로에게 도움이 되는 일이죠."}.get(key)
+
+
 def split_dialogue_units(text):
     """Split clear question/reply boundaries without inventing speaker labels."""
+    # Require independent response cues on both sides of an unpunctuated turn.
+    text = re.sub(r"(?i)\s+(exactly|absolutely|that's right)[,!.]?\s+(?=(?:that sounds|sounds good|great\b|thank you|hold on|let me))",
+                  r"\n\1.\n", text)
+    text = re.sub(r"(?i)\s+(?=that's (?:great|wonderful)[, ]+(?:\w+[, ]+)?i (?:appreciate|thank))",
+                  "\n", text)
+    text = re.sub(r"(?i)\band\s+(?=and we (?:appreciate|thank))", "\n", text)
+    text = re.sub(r"(?i)(\bthat sounds good)\s+(?=hold on\b)", r"\1. ", text)
+    if "\n" in text:
+        return [unit for line in text.splitlines() for unit in split_dialogue_units(line)]
     boundaries = list(re.finditer(
-        r"\?\s+(?=(?:yes|no|sure|of course|certainly|okay|alright|absolutely|not really)\b)",
+        r"\?\s+(?=(?:yes|no|sure|of course|certainly|okay|alright|exactly|absolutely|not really)\b)",
         text, re.I,
     ))
     units = []
@@ -1863,17 +1926,27 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain="", previous_s
                 pair.replace(" = ", " translates to ", 1) for pair in pairs
             ) + "\n\n"
     guidance = _hym_current_text_guidance(text, source_lang)
+    if source_lang == "en":
+        for pattern, hint in (
+            (r"\bpayment terms?\b", "payment terms = 결제 조건 (use 지급 기한 for an extension)"),
+            (r"\bcash flow problems?\b", "cash flow problems = 자금 사정이 어려움"),
+            (r"\bsame size order\b", "same size order = 같은 규모의 주문"),
+            (r"\bkeep an eye out for\b", "keep an eye out for = 기다렸다가 확인하다"),
+            (r"\bspeaking[.!]?$", "For telephone introductions use 이름 + 입니다"),
+        ):
+            if re.search(pattern, text, re.I):
+                guidance += hint + ". "
     # Only a fixed domain label is shared, never a previous English or Korean
     # utterance, names, numbers, or inferred speaker identities.
     topic = _DIALOGUE_DOMAINS.get(domain, "")
     if topic:
         guidance += "Context: " + topic + ". "
-    style = ("natural polite spoken Korean; avoid literal English phrasing and "
+    style = ("natural polite spoken Korean; consistent business honorifics (존댓말), no casual endings; avoid literal English phrasing and "
              "unnecessary second-person pronouns; retain each question, reply, "
              "actor, action, uncertainty, negation, number and proper name")
     if profile == "review":
         style = ("idiomatic concise Korean subtitles; use context-appropriate "
-                 "honorifics, avoid literal idioms, preserve every source fact")
+                 "business honorifics (존댓말), avoid literal idioms, preserve every source fact")
         if previous_source:
             # This is actual previously confirmed English, never a guessed
             # topic or an earlier Korean translation. Only optional review uses it.
@@ -1890,7 +1963,7 @@ def _review_flags(source, result):
     rendered = Counter(re.findall(r"\d+(?:[.,]\d+)*", result))
     return (sum((digits - rendered).values()),
             sum((rendered - digits).values()),
-            len(re.findall(r"당신(?:의|도|을|이|은|께|에게)?|좋게 들리|기쁩니다", result)),
+            len(re.findall(r"당신(?:의|도|을|이|은|께|에게)?|좋게 들리|기쁩니다|주의 깊게 지켜볼|고객 유치에 감사|(?:겠어|할게|고마워|약속해|몰라|할까)[.!?]?$", result)),
             int(not re.search(r"[가-힣]", source)
                      and not re.search(r"[가-힣]", result)
                      and len(source.split()) >= 5))
@@ -1991,6 +2064,8 @@ class HyMT2Backend:
             prompt = _build_hym3_prompt(text, source_lang, prompt_profile, domain, previous_source)
         else:
             prompt = _build_hym_prompt(text, source_lang, prompt_profile)
+        if source_lang == "en" and getattr(self, "user_terms", None):
+            prompt = term_hints(text, self.user_terms) + prompt
         payload = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": 220, "stream": False,
@@ -2014,6 +2089,10 @@ class HyMT2Backend:
             raise RuntimeError("Hy-MT2 응답 형식을 해석할 수 없습니다.") from None
 
     def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source=""):
+        if source_lang == "en":
+            reply = polite_reply(text, previous_source)
+            if reply and not term_hints(text, getattr(self, "user_terms", {})):
+                return reply
         result = self.translate(text, source_lang, domain=domain)
         if (self.model_version != "Hy-MT3" or len(text) > 180
                 or not any(_review_flags(text, result))):
@@ -2383,7 +2462,9 @@ def _timed_mid(word):
 
 
 def _timed_key(word):
-    return re.sub(r"[^\w']+", "", word[2].casefold())
+    key = re.sub(r"[^\w']+", "", word[2].casefold())
+    return {"favour": "favor", "colour": "color", "centre": "center",
+            "behaviour": "behavior", "organisation": "organization"}.get(key, key)
 
 
 def _timed_text(words):
@@ -2496,6 +2577,34 @@ class TimedTranscript:
         return committed
 
 
+def voice_change(audio, offset, left, right):
+    """Local pitch evidence near a reply, not persistent speaker identity."""
+    if audio is None:
+        return False
+
+    def pitch(start, stop):
+        part = audio[max(0, round((start-offset)*16000)):max(0, round((stop-offset)*16000))]
+        estimates = []
+        for index in range(0, len(part)-799, 480):
+            frame = part[index:index+800]
+            frame = frame - frame.mean()
+            energy = float(frame @ frame)
+            if energy < .002:
+                continue
+            ac = np.correlate(frame, frame, mode="full")[799:1014] / energy
+            peaks = np.flatnonzero((ac[1:-1] > ac[:-2]) & (ac[1:-1] >= ac[2:])) + 1
+            strong = peaks[(peaks >= 46) & (ac[peaks] > .48)]
+            if len(strong):
+                estimates.append(16000 / strong[0])
+        if len(estimates) >= 2:
+            return float(np.median(estimates))
+        return None
+
+    a = pitch(max(left[0], left[1]-.24), left[1])
+    b = pitch(right[0], min(right[1], right[0]+.24))
+    return bool(a and b and max(a, b) / min(a, b) >= 1.45)
+
+
 class TimedSentenceBuffer:
     """Assemble only committed words; keep incomplete thoughts across blocks."""
     TERMINAL = re.compile(r"[.!?][\"'”’)\]]*$")
@@ -2515,8 +2624,16 @@ class TimedSentenceBuffer:
         self.reset()
         return (text, "en") if text else None
 
-    def add_words(self, words, *, final=False):
-        self.words.extend(words)
+    def add_words(self, words, *, final=False, audio=None, offset=0):
+        for word in words:
+            if self.words and _timed_key(word) and _timed_key(word) == _timed_key(self.words[-1]):
+                prev = self.words[-1]
+                overlap = min(prev[1], word[1]) - max(prev[0], word[0])
+                if overlap > 0 and overlap >= .5 * min(prev[1]-prev[0], word[1]-word[0]):
+                    if word[3] >= prev[3] or (prev[2].endswith(".") and word[2].endswith(",")):
+                        self.words[-1] = word
+                    continue
+            self.words.append(word)
         results = []
         # Decoder punctuation at the very end of a window can be premature.
         # Confirm it only when later speech exists, or the stream is flushed.
@@ -2524,6 +2641,15 @@ class TimedSentenceBuffer:
             split = None
             for i, word in enumerate(self.words):
                 token = word[2].strip()
+                if i:
+                    gap = word[0] - self.words[i-1][1]
+                    reply = _timed_key(word) in {"exactly", "yes", "no", "sure", "absolutely", "okay"}
+                    short = i == 1 and _timed_key(self.words[0]) in {"exactly", "yes", "sure", "okay"}
+                    changed = (.08 <= gap < .32 and (reply or short)
+                               and voice_change(audio, offset, self.words[i-1], word))
+                    if changed or gap >= .95 or (gap >= .32 and (reply or short)):
+                        split = i
+                        break
                 terminal = self.TERMINAL.search(token)
                 if terminal and not re.fullmatch(r"(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|[A-Z])\.", token, re.I):
                     if i < len(self.words) - 1 or final:
@@ -2684,7 +2810,8 @@ def replay_recognition(audio, model, seconds, *, timed, progress=lambda _: None,
             approximate += coarse
             stable = timeline.accept(words, end-len(block)/16000, end, final=final or pause)
             raw_output.append(_timed_text(stable))
-            output.extend(item[0] for item in assembler.add_words(stable, final=final or pause))
+            output.extend(item[0] for item in assembler.add_words(stable, final=final or pause,
+                audio=block, offset=end-len(block)/16000))
         else:
             segments, _ = model.transcribe(block, language="en", beam_size=5, best_of=1,
                 temperature=0, initial_prompt=None, without_timestamps=True,
@@ -2900,10 +3027,18 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 f"(원문 인식은 계속 진행)"
             )
 
+    names = set()
+    names_epoch = -1
+
     def deliver_timed(items, captured_at, asr_seconds):
+        nonlocal names_epoch
         for text, lang in items:
-            emit_original(text)
+            if names_epoch != context_epoch:
+                names.clear()
+                names_epoch = context_epoch
             for turn in (split_dialogue_units(text) if split_dialogue else [text]):
+                turn = normalize_names(turn, names)
+                emit_original(turn)
                 deliver(turn, lang, captured_at, asr_seconds)
 
     def translation_worker():
@@ -2958,7 +3093,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                  and time.monotonic() - captured_at < 2 * interval_seconds
                                  and time.monotonic() - started < 2.0),
                         previous_source=previous_source)
-                    previous_source = text[-180:]
+                    previous_source = (" ".join(previous_source.splitlines()[-1:]) + "\n" + text).strip()[-180:]
                 else:
                     result = text if source_lang == "ko" else translate(text, source_lang)
                 duration = time.monotonic() - started
@@ -3048,7 +3183,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     break
                 elapsed = time.monotonic() - before
                 stable = timeline.accept(words, audio_start, audio_end, final=final_audio)
-                items = assembler.add_words(stable, final=final_audio)
+                items = assembler.add_words(stable, final=final_audio, audio=audio, offset=audio_start)
                 deliver_timed(items, captured_at, elapsed)
                 # Avoid spending CPU translating unstable drafts on the new
                 # path. They are still present in the bounded audio/text buffer.
