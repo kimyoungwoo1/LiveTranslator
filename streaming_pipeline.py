@@ -531,10 +531,16 @@ def normalize_names(text, known):
         if len(known) < 32:
             known.add(name)
 
+    # A repeated direct address at a decode seam may be a duplicate.
+    repeated = re.search(r"\b([A-Z][a-z]{3,}), \1([.!])$", text)
+    if repeated and repeated[1] in known and len(text.split()) > 3:
+        text = text[:repeated.start()] + repeated[1] + repeated[2]
+
     def address(match):
         word = match[1]
         variants = [n for n in known if n.replace("k", "c") == word.replace("k", "c")]
         return variants[0] if len(variants) == 1 else word
+    text = re.sub(r"^([A-Z][a-z]{3,})(?=, I\b)", address, text)
     text = re.sub(r"(?<=, )([A-Z][a-z]{3,})(?=[.!?]?$)", address, text)
     return re.sub(r"(?<=great )([A-Z][a-z]{3,})(?=,)", address,
                   re.sub(r"(?<=again )([A-Z][a-z]{3,})(?=,)", address, text))
@@ -545,8 +551,12 @@ def polite_reply(text, previous=""):
     if re.fullmatch(r"i(?:'ll| will) keep an eye out for (?:it|that)", key):
         if re.search(r"\be-?mail\b", previous, re.I):
             return "네, 메일이 오면 확인하겠습니다."
-    if re.fullmatch(r"(?:and )?we appreciate your business(?:, [a-z]+)?", key):
-        name = text.strip().rstrip(".!").partition(", ")[2]
+    if key == "you too" and re.search(r"talk to you soon|see you", previous, re.I):
+        return "네, 또 연락해요."
+    if re.fullmatch(r"(?:and )?we appreciate your business(?:,? [a-z]+)?", key):
+        name = re.split(r"(?i)business,? ", text.strip().rstrip(".!"))
+        name = name[-1] if len(name) > 1 else ""
+        name = {"Andrea": "안드레아", "Junko": "준코"}.get(name, name)
         return (name + " 님, " if name else "") + "저희와 거래해 주셔서 감사합니다."
     return {"exactly": "맞습니다.", "absolutely": "물론입니다.",
             "no problem": "네, 괜찮습니다.", "thanks again": "다시 한번 감사합니다.",
@@ -556,6 +566,9 @@ def polite_reply(text, previous=""):
 
 def split_dialogue_units(text):
     """Split clear question/reply boundaries without inventing speaker labels."""
+    text = re.sub(r"(?i)(\b(?:days?|weeks?|months?|hours?|today|tomorrow))\s+(?=I['’]m (?:not sure|afraid|sorry)\b)", r"\1.\n", text)
+    text = re.sub(r"(?i)\s+(I see)[,.]?\s+(?=so (?:you|your|we)\b)", r"\n\1.\n", text)
+    text = re.sub(r"(?i)(\bI need a favou?r)\s+(a favou?r)[.]?$", r"\1.\n\2?", text)
     # Require independent response cues on both sides of an unpunctuated turn.
     text = re.sub(r"(?i)\s+(exactly|absolutely|that's right)[,!.]?\s+(?=(?:that sounds|sounds good|great\b|thank you|hold on|let me))",
                   r"\n\1.\n", text)
@@ -1938,6 +1951,8 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain="", previous_s
         ):
             if re.search(pattern, text, re.I):
                 guidance += hint + ". "
+    if source_lang == "en" and re.search(r"\bpay(?:s)? on delivery\b", text, re.I):
+        guidance += "Payment occurs on delivery (배송 시 결제), not in advance. "
     if source_lang == "en" and re.search(r"\busually\b.*\d+ days?", text, re.I):
         guidance += "The days are a standard duration, not elapsed time. "
     if source_lang == "en" and re.search(r"\bexten\w*", text, re.I) and "payment term" in text.lower():
@@ -2010,6 +2025,8 @@ def polish_korean(source, result):
                     {"이": "가", "을": "를", "은": "는"}[m[1]], result)
     result = re.sub(r"([가-힣]+)죠,? 맞나요\?", r"\1죠?", result)
     result = re.sub(r"(^|[.!?]\s+)당신은\s+(?=[^.!?]+[?])", r"\1", result)
+    if re.search(r"\bpay(?:s)? on delivery\b", source, re.I):
+        result = re.sub(r"선불 결제를 하십니다|선불로 결제합니다|선불로 지불합니다", "배송 시 대금을 지급합니다", result)
     if re.search(r"\bit works both ways\b", source, re.I):
         result = result.replace("이는 상호적인 관계입니다", "서로에게 도움이 되는 일이죠")
     if re.search(r"\bexten\w*\b", source, re.I) and re.search(r"payment terms?", source, re.I):
@@ -2063,6 +2080,8 @@ def quality_check(source, result, terms=None):
         issues["부정 표현"] = 35
     if re.search(r"\busually\b", source, re.I) and re.search("지나가는데도|경과했", result):
         issues["통상 조건"] = 25
+    if re.search(r"\bpay(?:s)? on delivery\b", source, re.I) and re.search("선불|선결제|미리 지불", result):
+        issues["결제 시점"] = 40
     if source.rstrip().endswith("?") and not result.rstrip().endswith("?"):
         issues["질문"] = 12
     flags = _review_flags(source, result)
@@ -2075,8 +2094,8 @@ def quality_check(source, result, terms=None):
 
 def checked_translation(source, result, terms):
     check = quality_check(source, result, terms)
-    if set(check["issues"]) & {"숫자·주소·날짜", "단위", "이름·식별자", "부정 표현", "번역 누락", "통상 조건"}:
-        return "⚠ 원문 확인 (" + ", ".join(check["issues"]) + ") · " + source
+    if set(check["issues"]) & {"숫자·주소·날짜", "단위", "이름·식별자", "부정 표현", "번역 누락", "통상 조건", "결제 시점"}:
+        return "⚠ 원문 확인 (" + ", ".join(check["issues"]) + ") · " + (result.strip() or source)
     return result
 
 
@@ -2240,6 +2259,9 @@ class HyMT2Backend:
                     pass
             return result
         terms = getattr(self, "user_terms", {})
+        url = re.fullmatch(r"forward slash ([a-z ]+)[.!]?", text.strip(), re.I)
+        if url and re.search(r"(?:www|https?)[.: ]", previous_source, re.I):
+            return "/" + url[1].replace(" ", "").lower()
         reply = polite_reply(text, previous_source)
         if reply and not term_hints(text, terms):
             return checked_translation(text, reply, terms)
@@ -2747,6 +2769,122 @@ def voice_change(audio, offset, left, right):
     return bool(a and b and max(a, b) / min(a, b) >= 1.45)
 
 
+class SpeechTurn(str):
+    """Carry sample-clock timing through the queue without changing translator APIs."""
+    def __new__(cls, text, speaker, start, end):
+        item = super().__new__(cls, text)
+        item.speaker, item.start, item.end = speaker, start, end
+        return item
+
+
+class SessionVoices:
+    """Online acoustic clustering. No cross-session voice data or identity matching."""
+    def __init__(self):
+        self.centers = []
+        self.audio = None
+        self.start = 0
+
+    def feed(self, samples, start):
+        at = round(start * 16000)
+        if self.audio is not None and self.start <= at <= self.start + len(self.audio):
+            samples = np.concatenate((self.audio[:at-self.start], samples))
+            at = self.start
+        self.start = at + max(0, len(samples) - 480000)
+        self.audio = samples[-480000:].copy()
+
+    def segment(self, begin, end):
+        if self.audio is None or begin is None:
+            return None
+        lo, hi = round(begin*16000)-self.start, round(end*16000)-self.start
+        if lo < -800 or hi <= 0:
+            return None
+        return self.audio[max(0,lo):hi]
+
+    @staticmethod
+    def signature(samples):
+        if samples is None or len(samples) < 4000:
+            return None
+        # 40 ms frames, at most 96 per observation. Ignore low-energy and
+        # unvoiced frames before comparing pitch and smoothed spectral envelope.
+        frames = np.lib.stride_tricks.sliding_window_view(samples, 640)[::320]
+        frames = frames[::max(1, (len(frames)+95)//96)]
+        frames = frames - frames.mean(axis=1, keepdims=True)
+        power = np.mean(frames**2, axis=1)
+        frames = frames[power > max(1e-6, .04 * np.percentile(power, 90))]
+        if len(frames) < 5:
+            return None
+        spectrum = abs(np.fft.rfft(frames*np.hanning(640), n=1024))**2
+        ac = np.fft.irfft(spectrum)[:, :231]
+        ac /= np.maximum(ac[:, :1], 1e-10)
+        peaks = (ac[:, 45:230] > ac[:, 44:229]) & (ac[:, 45:230] >= ac[:, 46:231])
+        strength = np.where(peaks, ac[:, 45:230], 0)
+        good = strength.max(axis=1) > .35
+        if good.sum() < 5:
+            return None
+        pitches = 16000 / (45 + strength[good].argmax(axis=1))
+        bands = spectrum[good, 4:260].reshape(-1, 16, 16).sum(axis=2)
+        envelope = np.log(bands + bands.max(axis=1, keepdims=True)*1e-5)
+        envelope -= envelope.mean(axis=1, keepdims=True)
+        return np.log2(np.median(pitches)), np.median(envelope, axis=0)
+
+    @staticmethod
+    def distance(a, b):
+        return abs(a[0]-b[0]) + .075 * np.mean(abs(a[1]-b[1]))
+
+    def assign(self, start, end):
+        feature = self.signature(self.segment(start, end))
+        if feature is None:
+            return "?"
+        scores = [self.distance(feature, v) for v in self.centers]
+        if not scores or min(scores) > .56:
+            if len(scores) >= 8 or end-start < .48:
+                return "?"
+            self.centers.append(feature)
+            return chr(64+len(self.centers))
+        k = scores.index(min(scores))
+        if scores[k] > .45 or (len(scores) > 1 and sorted(scores)[1]-scores[k] < .055):
+            return "?"
+        if end-start > .7 and scores[k] < .33:
+            self.centers[k] = tuple(.84*x+.16*y for x,y in zip(self.centers[k], feature))
+        return chr(65+k)
+
+    def split(self, words):
+        # Check word boundaries with enough speech on both sides. A pause
+        # alone does not imply a new speaker.
+        first = 0
+        for i in range(1, len(words)):
+            prev, nxt = words[i-1], words[i]
+            if nxt[0]-prev[1] < .12 or prev[1]-words[first][0] < .48 or words[-1][1]-nxt[0] < .48:
+                continue
+            a = self.signature(self.segment(max(words[first][0], prev[1]-.75), prev[1]))
+            b = self.signature(self.segment(nxt[0], min(words[-1][1], nxt[0]+.75)))
+            if a and b and self.distance(a, b) > .64:
+                yield words[first:i]
+                first = i
+        if words[first:]:
+            yield words[first:]
+
+
+def dialogue_turns(text, words, voices, split_text):
+    groups = voices.split(words) if words else [()]
+    for group in groups:
+        source = _timed_text(group) if group else text
+        parts = split_dialogue_units(source) if split_text else [source]
+        pos = 0
+        for index, part in enumerate(parts):
+            if not group:
+                yield part
+                continue
+            stop = len(group) if index == len(parts)-1 else min(len(group), pos+len(part.split()))
+            span = group[pos:stop]
+            pos = stop
+            if span:
+                begin, end = span[0][0], span[-1][1]
+                yield SpeechTurn(part, voices.assign(begin, end), begin, end)
+            else:
+                yield part
+
+
 class TimedSentenceBuffer:
     """Assemble only committed words; keep incomplete thoughts across blocks."""
     TERMINAL = re.compile(r"[.!?][\"'”’)\]]*$")
@@ -2767,6 +2905,7 @@ class TimedSentenceBuffer:
         return (text, "en") if text else None
 
     def add_words(self, words, *, final=False, audio=None, offset=0):
+        self.spans = []
         for word in words:
             if self.words and _timed_key(word) and _timed_key(word) == _timed_key(self.words[-1]):
                 prev = self.words[-1]
@@ -2806,12 +2945,15 @@ class TimedSentenceBuffer:
                     break
             if split is None:
                 break
+            self.spans.append(self.words[:split])
             text = _timed_text(self.words[:split])
             self.words = self.words[split:]
             if text:
                 results.append((text, "en"))
         self.text = _timed_text(self.words)
         if final:
+            if self.words:
+                self.spans.append(self.words[:])
             item = self.flush()
             if item:
                 results.append(item)
@@ -3060,6 +3202,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     supports_hotwords = _supports_hotwords(model)
     preview = PendingPreview(emit_preview) if emit_preview is not None and assembler else None
     context_epoch = 0
+    voices = SessionVoices()
+    block_turn = None
 
     def queue_audio(block, rate, cut_mid_speech, audio_end, new_start, final=False):
         item = (time.monotonic(), block, rate, cut_mid_speech, audio_end, new_start, final)
@@ -3155,6 +3299,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             return
         if preview is not None:
             preview.invalidate()
+        if not timed_mode and block_turn is not None:
+            text = SpeechTurn(text, *block_turn)
         task = (text, source_lang, captured_at, asr_seconds, context_epoch)
         try:
             translation_pending.put_nowait(task)
@@ -3173,16 +3319,23 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             )
 
     names = set()
-    names_epoch = -1
+    last_turn = None
 
     def deliver_timed(items, captured_at, asr_seconds):
-        nonlocal names_epoch
-        for text, lang in items:
-            if names_epoch != context_epoch:
-                names.clear()
-                names_epoch = context_epoch
-            for turn in (split_dialogue_units(text) if split_dialogue else [text]):
-                turn = normalize_names(turn, names)
+        nonlocal last_turn
+        for index, (text, lang) in enumerate(items):
+            spans = getattr(assembler, "spans", [])
+            words = spans[index] if index < len(spans) else []
+            for raw in dialogue_turns(text, words, voices, split_dialogue):
+                turn = normalize_names(raw, names)
+                if isinstance(raw, SpeechTurn):
+                    if (last_turn is not None and raw.speaker != "?" and last_turn.speaker == raw.speaker
+                            and 0 <= raw.start-last_turn.end < .25):
+                        address = re.match(r"^([A-Z][a-z]{3,}), (I .+)", turn)
+                        if address and address[1] in names and last_turn.rstrip(".!").endswith(", "+address[1]):
+                            turn = address[2]
+                    turn = SpeechTurn(turn, raw.speaker, raw.start, raw.end)
+                    last_turn = turn
                 emit_original(turn)
                 deliver(turn, lang, captured_at, asr_seconds)
 
@@ -3303,6 +3456,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 before = time.monotonic()
                 audio_start = audio_end - len(samples) / rate
                 audio = resample_poly(samples, 16000, rate).astype(np.float32)
+                voices.feed(audio, audio_start)
                 if float(np.sqrt(np.mean(audio * audio))) < 0.0005:
                     deliver_timed(assembler.add_words(timeline.flush(), final=True), captured_at, 0)
                     # Preserve watermark: overlapping audio may be present in
@@ -3426,6 +3580,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             if not original:
                 emit_status("중복 인식된 구간을 제거했습니다 · 음성 수집은 계속됩니다.")
                 continue
+            voices.feed(audio, audio_end-len(audio)/16000)
+            block_turn = (voices.assign(new_start, audio_end), new_start, audio_end)
             emit_original(original)
             if assembler:
                 ready = assembler.add(original, source_lang, time.monotonic(),
