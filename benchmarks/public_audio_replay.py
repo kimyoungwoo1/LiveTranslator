@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 # Only Windows device APIs are unused in file replay.
 with mock.patch.dict(sys.modules, {"pyaudiowpatch": ModuleType("pyaudiowpatch")}):
-    from streaming_pipeline import replay_recognition, decode_local_audio
+    from streaming_pipeline import replay_recognition, decode_local_audio, SpeakerEncoder
 
 DATASET = "hf-internal-testing/librispeech_asr_dummy"
 
@@ -35,6 +35,16 @@ def main():
         parts.extend([audio, np.zeros(3200, dtype=np.float32)])
         references.append(row["text"])
         ids.append(row["id"])
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        encoder = SpeakerEncoder(folder, print)
+        embeddings = [encoder(x) for x in parts[::2]]
+        if not all(x is not None and len(x) >= 64 and np.isfinite(x).all() for x in embeddings):
+            raise RuntimeError("Invalid speech embedding")
+        similarity = float(embeddings[0] @ encoder(parts[0]*.8))
+        print("Speaker model: 5 real utterances, dimension", len(embeddings[0]), "gain consistency", similarity)
+        if similarity < .85:
+            raise RuntimeError("Unstable embedding")
     signal = np.concatenate(parts)
     reference = " ".join(references)
     model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
