@@ -1,15 +1,15 @@
 {
-  "version": "0.7.0",
+  "version": "0.7.1",
   "min_bootstrap": "0.6.0",
-  "notes": "Rework English quality-priority speech capture with sample-clock timestamps, 2-second audio overlap, held uncommitted tail, acoustic-time reconciliation, bounded sentence assembly and optional confidence-ranked retry. Preserve legacy real-time and Japanese paths, installed models and settings. Reduce MT3 prompt rewriting, use confirmed preceding utterance only for guarded optional review. Add local audio-file quality replay with optional reference WER, compute RTF and sequential comparison of installed Hy-MT2/3. Windows regression passed; public 63.45-second speech replay on CPU Whisper Small: legacy WER 12.58%, 13.03s compute; new WER 11.92%, 17.66s compute. This is read-speech ASR, not real meeting quality or concurrent latency. LFM2/QuickMT remain independent benchmark candidates.",
+  "notes": "영어 품질 우선 모드의 중복 인식과 대화 경계 처리 개선, Hy-MT 사용자 용어 사전 추가, Hy-MT3 업무 존댓말·관용 표현·문맥 검토 개선 및 짧은 응답 처리 단축.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.7.0/app_core.py",
-      "git_sha1": "7694de11b0e084a5668441d0cfe9f95b0b2d729a"
+      "path": "updates/v0.7.1/app_core.py",
+      "git_sha1": "64bec3967e48405fc326042f8349f4958bce9ae3"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.7.0/streaming_pipeline.py",
-      "git_sha1": "43e43380da2b8888a2e06fcb912bd0e86098977d"
+      "path": "updates/v0.7.1/streaming_pipeline.py",
+      "git_sha1": "bdec405074c2dad68d6b5e069ca2d8994abe2f65"
     }
   }
 }
