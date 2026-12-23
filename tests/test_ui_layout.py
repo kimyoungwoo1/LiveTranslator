@@ -40,7 +40,7 @@ class DashboardTests(unittest.TestCase):
     def test_footer_is_reserved_before_expanding_transcripts(self):
         ui = ast.get_source_segment(SRC, app_method("build_ui"))
         self.assertLess(ui.index('footer.pack(side="bottom", fill="x")'),
-                        ui.index('transcript.pack(fill="both", expand=True'))
+                        ui.index('views.pack(fill="both", expand=True'))
         self.assertIn('min(1050, screen_h - 105)', ui)
         self.assertIn('height=9, wrap="word"', ui)
 
@@ -148,7 +148,7 @@ class DashboardTests(unittest.TestCase):
         """Regression: custom scrollbar styles cause missing Vertical.* layouts."""
         ui = ast.get_source_segment(SRC, app_method("build_ui"))
         self.assertIn('ttk.Scrollbar(text_row, orient="vertical"', ui)
-        self.assertIn('ttk.Panedwindow(outer, orient="vertical")', ui)
+        self.assertIn('ttk.Panedwindow(views, orient="vertical")', ui)
         self.assertIn('ttk.Progressbar(meter, variable=self.audio_meter', ui)
         for broken_style in (
             'style="LT.TScrollbar"',
@@ -178,6 +178,8 @@ class DashboardTests(unittest.TestCase):
                 root.update_idletasks()
             self.assertIsNotNone(app.original)
             self.assertIsNotNone(app.translated)
+            self.assertIsInstance(app.conversation, app_core.Conversation)
+            self.assertEqual(len(app.transcript_splitter.master.tabs()), 2)
         finally:
             root.destroy()
 

@@ -1,4 +1,7 @@
 """Exercise real Tk widgets on Windows; stub only audio imports."""
+# Keep ctypes pointer types stable when temporary audio imports are restored.
+import ctypes
+from ctypes import wintypes
 import importlib.util
 from pathlib import Path
 import sys
