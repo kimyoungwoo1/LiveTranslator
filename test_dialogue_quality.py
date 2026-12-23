@@ -327,3 +327,30 @@ class LiveRegression(unittest.TestCase):
         result=sp.HyMT2Backend.translate_final(backend,text,"en",can_review=review)
         review.progress.assert_called_once_with("현재 자금 사정이 어렵습니다.")
         self.assertIn("60일",result)
+
+class Session13(unittest.TestCase):
+    def test_disfluencies_and_identifiers(self):
+        bad = "This is a little, uh, d - but I need an extension on the payment terms"
+        self.assertTrue(sp.speech_defects(bad)[0])
+        self.assertEqual(sp.spoken_english(bad), "I need an extension on the payment terms")
+        self.assertTrue(sp.speech_defects("promise this won't happen")[1])
+        self.assertEqual(sp.spoken_english("Use ER and UDP 500."),"Use ER and UDP 500.")
+        self.assertEqual(sp.sentence_case("can you confirm"), "Can you confirm?")
+
+    def test_earlier_questions(self):
+        groups=[{"text":"Is the Finance ZPA policy enabled?"}]+[{"text":"Okay."}]*7+[{"text":"Check the ZPA policy."}]
+        self.assertEqual(list(sp.meeting_memory(groups))[-1],groups[0]["text"])
+        self.assertEqual(sp.polite_reply("What do you need?","I need a favor."),"어떤 부탁이신가요?")
+        self.assertIn("잘 받았습니다",sp.business_polish("Everything's fine with the order.", "주문은 모두 순조롭게 진행되고 있습니다.","Everything arrived okay?"))
+
+    def test_tech_direction(self):
+        self.assertIn("부정 표현",sp.quality_check("Block TCP 443.","TCP 443을 허용합니다.")["issues"])
+        self.assertNotIn("부정 표현",sp.quality_check("Disable ZPA.","ZPA를 비활성화합니다.")["issues"])
+        self.assertIn("Retain ZPA",sp.meeting_prompt("Check ZPA.","기술 회의",{}))
+
+    def test_retry_fragment(self):
+        words=[(0,.3,"uh,",.9),(.3,.6,"d -",.9),(.6,1,"but",.9)]
+        good=[(0,.3,"a",.9),(.3,.6,"delay",.9),(.6,1,"but",.9)]
+        with patch.object(sp,"recognize_window",return_value=([],None)), patch.object(sp,"timed_words",side_effect=[(words,False),(good,False)]), patch.object(sp,"clean_decode",side_effect=lambda w,*a:w):
+            result=sp.decode_timed_window(None,np.ones(16000),0,retry_allowed=lambda:True)
+        self.assertEqual(result,(good,False,True))

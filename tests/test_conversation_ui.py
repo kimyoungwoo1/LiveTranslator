@@ -122,6 +122,21 @@ class ConversationUI(unittest.TestCase):
             self.assertEqual(shown.count("Yes."),2)
             self.assertLess(shown.index("네."),shown.index("맞습니다."))
 
+            chat.reset()
+            Turn.speaker,Turn.start,Turn.end="?",1,2
+            chat.append(Turn("Hello?"), "여보세요?")
+            Turn.speaker,Turn.start,Turn.end="A",2,3
+            chat.append(Turn("Junko Mori speaking."), "모리 준코입니다.")
+            self.assertEqual(chat.rows[0][0],"A")
+            self.assertNotIn("문맥 추정", chat.box.get("1.0","end"))
+            chat.details.set(True)
+            chat.toggle_original()
+            self.assertNotIn("Hello?",chat.box.get("1.0","end"))
+            self.assertIn("여보세요?",chat.box.get("1.0","end"))
+            self.assertIn("문맥 추정",chat.box.get("1.0","end"))
+            chat.append(Turn("This recording is from the British Council."),"안내입니다.")
+            self.assertEqual(chat.rows[-1][0],"N")
+            self.assertIn("내레이션",chat.box.get("1.0","end"))
             with patch.object(app.App, "refresh"), patch.object(app.App, "consume"), patch.object(app.App, "load_settings", return_value={}):
                 dashboard = app.App(root)
                 root.deiconify()

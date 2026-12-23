@@ -1,15 +1,15 @@
 {
-  "version": "0.12.1",
+  "version": "0.13.0",
   "min_bootstrap": "0.6.0",
-  "notes": "설정을 메인 화면 안의 팝업으로 변경했습니다. Esc로 닫기, 탭 유지, 창 크기 자동 조절을 지원합니다.",
+  "notes": "음성 재인식, 업무·기술 번역과 전체 대화 문맥 교정, 화자 추정 및 내레이션 구분, 한국어 중심 보기(Ctrl+O), 신뢰도 선택 표시와 임시 자막 개선",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.12.1/app_core.py",
-      "git_sha1": "ce6a9dd1c5099b6a2d2b32bbeaa90d67cd3e1d1f"
+      "path": "updates/v0.13.0/app_core.py",
+      "git_sha1": "97856f63e38a963db0aa8ab7d5c75c77ec404089"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.12.1/streaming_pipeline.py",
-      "git_sha1": "c2785b1947825364b59f65a2e5b5abf1447e6a08"
+      "path": "updates/v0.13.0/streaming_pipeline.py",
+      "git_sha1": "7ee7a2d1759b826fbc5693e7ed138278552cc064"
     }
   }
 }
