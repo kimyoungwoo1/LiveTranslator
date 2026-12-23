@@ -534,7 +534,10 @@ class Conversation:
             self.box.insert("end", "●  " + self.label(key) + "    " + self.stamp(start) + "   · " + self.conf[index] + "\n", (key,))
         else:
             self.box.insert("end", self.stamp(start) + " · " + self.conf[index] + "   ", ("source",))
-        self.box.insert("end", source+"\n", ("source",))
+        if source == target and re.search("[가-힣]",source):
+            self.box.insert("end", "한국어 원문  ", ("source",))
+        else:
+            self.box.insert("end", source+"\n", ("source",))
         if warning:
             self.box.insert("end", warning+"\n", ("warning",))
         self.box.insert("end", target+"\n", ("target",))
@@ -582,6 +585,7 @@ class App:
         self.settings = self.load_settings()
         self.mode = tk.StringVar(value="output" if (self.settings.get("audio_device") or {}).get("loopback", True) else "input")
         self.device = tk.StringVar()
+        self.keep_korean = tk.BooleanVar(value=self.settings.get("keep_korean", True))
         self.language = tk.StringVar(value=self.settings.get("language", "en"))
         # v0.6.37 migrates manual ASR selection to automatic, with an optional override.
         self.model = tk.StringVar(value=self.settings.get("asr_mode", "auto"))
@@ -630,6 +634,7 @@ class App:
             **{k:v for k,v in self.settings.items() if k in ("speaker_limit","speaker_ai","speaker_sides")},
             "meeting_mode": self.meeting_mode.get() if hasattr(self, "meeting_mode") else self.settings.get("meeting_mode", "비즈니스"),
             "user_terms": self.settings.get("user_terms", {}),
+            "keep_korean": self.keep_korean.get() if hasattr(self,"keep_korean") else True,
             "language": self.language.get(), "model": self._recognition_options()[0],
             "asr_mode": self.model.get(),
             "asr_profile": self.asr_profile.get(),
@@ -831,7 +836,9 @@ class App:
             row, values=["품질 우선", "실시간 우선"], state="readonly",
             textvariable=self.asr_profile, width=12, style="LT.TCombobox")
         self.profile_combo.pack(side="left")
-        ttk.Label(source, text="자동 인식: 품질 우선은 small·5초 이상, 실시간 우선은 base. small 최초 사용 시 모델 다운로드가 필요합니다.",
+        ttk.Checkbutton(row, text="한국어 원문 유지", variable=self.keep_korean,
+                        command=self.persist).pack(side="left", padx=10)
+        ttk.Label(source, text="한국어 원문 유지 · 영어/일본어 대화 중 한국어는 번역 없이 표시합니다. 다음 녹음부터 적용됩니다.",
                   style="LTCardMuted.TLabel").pack(anchor="w", pady=(6, 0))
 
         self._update_mode_ui()
@@ -1163,6 +1170,11 @@ class App:
         threading.Thread(target=job,daemon=True).start()
 
     def retry_line(self, source, index, win, field, msg):
+        if re.search("[가-힣]", source):
+            field.delete("1.0","end")
+            field.insert("1.0",source)
+            msg.set("한국어 원문 유지 · 저장을 눌러 적용하세요.")
+            return
         if not source:
             return
         if self.running or self.summary_running or self._translation_compare_busy or self._hym_install_busy:
@@ -1250,6 +1262,9 @@ class App:
 
     @staticmethod
     def record_block(stamp,original,translated):
+        if (re.search("[가-힣]",translated) and
+                (original == translated or original.endswith("] " + translated))):
+            return (f"{stamp}\n[한국어 원문]\n{original.strip()}\n"+"-"*48+"\n\n").encode("utf-8")
         return (f"{stamp}\n[원문]\n{original.strip()}\n[한국어 번역]\n{translated.strip()}\n"
                 + "-"*48+"\n\n").encode("utf-8")
 
@@ -2240,6 +2255,7 @@ class App:
         self.session_engine = engine
         self.session_hym_version = version
         self.session_language = self.language.get()
+        self.session_keep_korean = self.keep_korean.get() if hasattr(self,"keep_korean") else True
         self.stop_signal = threading.Event()
         self.running = True
         self.set_live_indicator("running")
@@ -2342,6 +2358,7 @@ class App:
                                    lambda text:self.events.put(("voice_info",text)))
             skipped_audio, skipped_translation = run_stream(
                 speaker_engine=voices,
+                korean_passthrough=getattr(self,"session_keep_korean", True),
                 selected=selected,
                 interval_seconds=seconds,
                 language=language,

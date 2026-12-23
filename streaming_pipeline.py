@@ -2652,6 +2652,10 @@ def _timed_key(word):
 
 def _timed_text(words):
     # Whisper usually includes leading spaces, but a segment can omit them.
+    if any(has_korean(w[2]) for w in words):
+        # Whisper includes the original space on word starts. Particles and
+        # syllables without a leading space must stay attached.
+        return "".join(w[2] for w in words).strip()
     return " ".join(w[2].strip() for w in words if w[2].strip())
 
 
@@ -3157,13 +3161,52 @@ def clean_decode(words, audio, offset):
     return kept
 
 
-def decode_timed_window(model, audio, offset, *, beam=5, retry_allowed=lambda: False):
+def has_korean(text):
+    return bool(re.search(r"[가-힣ㄱ-ㅎㅏ-ㅣ]", text))
+
+
+def caption_parts(text, primary, mixed):
+    """Keep technical terms in Korean sentences. Split only clear sentence changes."""
+    if not mixed or not has_korean(text):
+        yield text, primary
+        return
+    # A language decision for a whole Whisper window is too coarse for a
+    # question followed by an answer. Separate only at sentence boundaries.
+    for part in re.split(r"(?<=[.!?。！？])\s+", str(text).strip()):
+        if not part:
+            continue
+        if has_korean(part):
+            lang = "ko"
+        elif re.search(r"[ぁ-ヿ]", part):
+            lang = "ja"
+        elif re.search(r"[A-Za-z]", part):
+            lang = "en"
+        else:
+            lang = primary
+        if isinstance(text, SpeechTurn):
+            part = SpeechTurn(part, text.speaker, text.start, text.end, text.confidence)
+        yield part, lang
+
+
+def recognize_window(model, audio, primary, mixed, **options):
+    """Detect language per speech window, retaining the selected fallback language."""
+    detect = primary == "auto" or (mixed and primary in ("en", "ja"))
+    segments, info = model.transcribe(audio, language=None if detect else primary, **options)
+    detected = getattr(info,"language",None) or primary
+    if mixed and primary in ("en","ja") and detected not in ("ko", primary):
+        # The segment iterator is lazy. Avoid dispatch to an uninstalled MT pair.
+        segments, info = model.transcribe(audio, language=primary, **options)
+        detected = primary
+    return segments, detected if detect else primary
+
+
+def decode_timed_window(model, audio, offset, *, beam=5, retry_allowed=lambda: False, mixed=False):
     """Decode the same audio again only if low confidence and spare capacity."""
     started = time.monotonic()
     duration = len(audio) / 16000
     def decode(size):
-        segments, _ = model.transcribe(
-            audio, language="en", beam_size=size, best_of=1, temperature=0,
+        segments, _ = recognize_window(
+            model, audio, "en", mixed, beam_size=size, best_of=1, temperature=0,
             initial_prompt=None, without_timestamps=False, word_timestamps=True,
             condition_on_previous_text=False, vad_filter=False,
         )
@@ -3376,7 +3419,7 @@ class PendingPreview:
 
 def run_stream(selected, interval_seconds, language, model, translate, emit_status,
                emit_original, emit_result, stop_event, quality_mode=False, emit_audio_level=None,
-               emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False, speaker_engine=None):
+               emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False, speaker_engine=None, korean_passthrough=False):
     pending = queue.Queue(maxsize=6 if quality_mode else 4)
     # Text translation must not stop Whisper from recognizing the next audio block.
     translation_pending = queue.Queue(maxsize=40)
@@ -3385,6 +3428,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     recognition_done = threading.Event()
     abort = threading.Event()
     skipped = [0]
+    mixed = korean_passthrough and language in ("en","ja","auto")
     timed_mode = quality_mode and quality_priority and language == "en" and supports_timed_recognition(model)
     timeline = TimedTranscript() if timed_mode else None
     assembler = (TimedSentenceBuffer(interval_seconds) if timed_mode else
@@ -3455,7 +3499,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     quiet_samples += samples.size
                 else:
                     quiet_samples = 0
-                if not (should_finalize_timed_audio(count, quiet_samples, rate, interval_seconds) if timed_mode else should_finalize_audio(
+                speech_pause = mixed and quiet_samples >= int(.42*rate) and count >= int(1.2*rate)
+                if not speech_pause and not (should_finalize_timed_audio(count, quiet_samples, rate, interval_seconds) if timed_mode else should_finalize_audio(
                     count, quiet_samples, rate, interval_seconds, quality_mode
                 )):
                     continue
@@ -3466,7 +3511,10 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 )
                 cut_mid_speech = quality_mode and quiet_samples < int(rate * 0.28)
                 new_start = (sample_clock - count) / rate
-                pause_end = timed_mode and quiet_samples >= int(rate * 0.55)
+                pause_end = timed_mode and (speech_pause or quiet_samples >= int(rate * 0.55))
+                if speech_pause:
+                    # A completed turn must not bias detection in the next turn.
+                    overlap_tail = np.empty(0, dtype=np.float32)
                 parts = []
                 count = 0
                 quiet_samples = 0
@@ -3499,22 +3547,23 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             preview.invalidate()
         if not timed_mode and block_turn is not None:
             text = SpeechTurn(text, *block_turn)
-        task = (text, source_lang, captured_at, asr_seconds, context_epoch)
-        try:
-            translation_pending.put_nowait(task)
-        except queue.Full:
-            # Never hold the ASR thread waiting on text translation.
-            # Drop the oldest *translation* task, not the captured audio.
+        for part, detected in caption_parts(text, source_lang, mixed):
+            task = (part, detected, captured_at, asr_seconds, context_epoch)
             try:
-                translation_pending.get_nowait()
-                translated_dropped[0] += 1
-            except queue.Empty:
-                pass
-            translation_pending.put_nowait(task)
-            emit_status(
-                f"번역 대기열 초과 · 오래된 번역 {translated_dropped[0]}개 생략 "
-                f"(원문 인식은 계속 진행)"
-            )
+                translation_pending.put_nowait(task)
+            except queue.Full:
+                # Never hold the ASR thread waiting on text translation.
+                # Drop the oldest *translation* task, not the captured audio.
+                try:
+                    translation_pending.get_nowait()
+                    translated_dropped[0] += 1
+                except queue.Empty:
+                    pass
+                translation_pending.put_nowait(task)
+                emit_status(
+                    f"번역 대기열 초과 · 오래된 번역 {translated_dropped[0]}개 생략 "
+                    f"(원문 인식은 계속 진행)"
+                )
 
     names = set()
     last_turn = None
@@ -3524,10 +3573,11 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
         for index, (text, lang) in enumerate(items):
             spans = getattr(assembler, "spans", [])
             words = spans[index] if index < len(spans) else []
-            for raw in dialogue_turns(text, words, voices, split_dialogue):
-                turn = normalize_names(raw, names)
+            korean = mixed and has_korean(text)
+            for raw in dialogue_turns(text, words, voices, split_dialogue and not korean):
+                turn = raw if korean else normalize_names(raw, names)
                 if isinstance(raw, SpeechTurn):
-                    if (last_turn is not None and raw.speaker != "?" and last_turn.speaker == raw.speaker
+                    if (not korean and last_turn is not None and raw.speaker != "?" and last_turn.speaker == raw.speaker
                             and 0 <= raw.start-last_turn.end < .25):
                         address = re.match(r"^([A-Z][a-z]{3,}), (I .+)", turn)
                         if address and address[1] in names and last_turn.rstrip(".!").endswith(", "+address[1]):
@@ -3570,7 +3620,12 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                 pass
                     continue
                 started = time.monotonic()
-                if translate_final is not None and source_lang in ("en", "ja"):
+                if source_lang == "ko":
+                    # Korean must bypass both local and cloud translation, including
+                    # review and hallucination checks. Keep caption speaker metadata.
+                    result = text
+                    previous_key = None
+                elif translate_final is not None and source_lang in ("en", "ja"):
                     key = (epoch, source_lang)
                     if key != previous_key:
                         previous_domain, domain_age = "", 0
@@ -3602,7 +3657,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     previous_source = context_tail(previous_source, text)
                     histories[who] = context_tail(local, text)
                 else:
-                    result = text if source_lang == "ko" else translate(text, source_lang)
+                    result = translate(text, source_lang)
                 duration = time.monotonic() - started
                 if abort.is_set():
                     break
@@ -3682,7 +3737,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     continue
                 emit_status(f"시간 기반 음성 인식 중 · 대기 {pending.qsize()}개")
                 words, approximate, retried = decode_timed_window(
-                    model, audio, audio_start, beam=choose_asr_beam_size(True, pending.qsize()),
+                    model, audio, audio_start, mixed=mixed, beam=choose_asr_beam_size(True, pending.qsize()),
                     retry_allowed=lambda: (pending.empty() and translation_pending.empty()
                                            and not stop_event.is_set()
                                            and time.monotonic() - last_retry_at >= 15
@@ -3754,9 +3809,10 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             # the installed decoder exposes the official hotwords argument.
             hotwords = recognition_hotwords(recent_transcript, language, quality_mode)
             asr_options = {"hotwords": hotwords} if supports_hotwords and hotwords else {}
-            segments, metadata = model.transcribe(
-                audio,
-                language=None if language == "auto" else language,
+            if mixed:
+                prompt, asr_options = None, {}
+            segments, source_lang = recognize_window(
+                model, audio, language, mixed,
                 beam_size=choose_asr_beam_size(quality_mode, pending.qsize()),
                 best_of=1,
                 temperature=0,
@@ -3766,8 +3822,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 vad_filter=False,
                 **asr_options,
             )
-            source_lang = metadata.language if language == "auto" else language
             raw_original = _join_recognized_segments(segments, source_lang, quality_mode)
+            if mixed and has_korean(raw_original):
+                source_lang = "ko"
             if abort.is_set():
                 break
             if not raw_original:
@@ -3799,6 +3856,17 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 continue
             voices.feed(audio, audio_end-len(audio)/16000)
             block_turn = (voices.assign(new_start, audio_end, original), new_start, audio_end, voices.certainty)
+            if source_lang == "ko":
+                if assembler:
+                    prior = assembler.flush()
+                    if prior:
+                        deliver(*prior, captured_at, asr_seconds)
+                if preview is not None:
+                    preview.invalidate()
+                emit_original(original)
+                deliver(original, "ko", captured_at, asr_seconds)
+                context_epoch += 1
+                continue
             emit_original(original)
             if assembler:
                 ready = assembler.add(original, source_lang, time.monotonic(),
