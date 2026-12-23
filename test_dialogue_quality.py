@@ -267,3 +267,34 @@ class KoreanPassthrough(unittest.TestCase):
                 self.assertEqual(languages,[None,None,None])
                 self.assertEqual(events,[("Please check.","번역"),("ZPA가 연결됩니다.","ZPA가 연결됩니다."),("Thanks.","번역")])
                 self.assertEqual([call.args[0] for call in (final if timed else basic).call_args_list],["Please check.","Thanks."])
+
+class MeetingQuality(unittest.TestCase):
+    def test_referents(self):
+        history = sp.history_for_turn("I'll email you the order.\nThanks.","Sure.\nThanks.")
+        self.assertIn("메일",sp.polite_reply("I'll keep an eye out for it.",history))
+        self.assertEqual(sp.recent_subject("Check your email.\nI will send the report."),"보고서")
+        self.assertEqual(sp.normalize_names("I promise this won't become the norm Junco.",{"Junko"}),
+                         "I promise this won't become the norm Junko.")
+
+    def test_payment_and_clauses(self):
+        source = "This is difficult but I need an extension on the payment terms."
+        self.assertIn("대금 지급 기한",sp.business_polish(source,"결제 조건에 연장이 필요합니다."))
+        self.assertEqual(sp.business_polish("The payment terms changed.","결제 조건이 바뀌었습니다."),"결제 조건이 바뀌었습니다.")
+        text = "I know there are usually 30 days but we're having some cash flow problems you'd really be helping us out if you could extend it to 60 days."
+        parts = sp.meaning_units(text)
+        self.assertEqual(len(parts),2)
+        self.assertEqual(" ".join(parts),text)
+        self.assertIn("60일로",sp.business_polish(parts[1],"60일까지 연장해 주세요."))
+
+    def test_end_pass(self):
+        import threading
+        rows=[("A",0,2,"Hello.","안녕",""),("A",2,4,"How are you?","잘 지내요?",""),
+              ("B",5,6,"네.","네.",""),("A",7,8,"Bye.","직접 수정","")]
+        backend=Mock()
+        backend.translate_final.return_value="안녕하세요. 잘 지내세요?"
+        results=[]
+        sp.finalize_dialogue(rows,{3},{2:"ko"},backend,threading.Event(),lambda *args:results.append(args))
+        self.assertEqual([r[3] for r in results],["안녕하세요. 잘 지내세요?","네.","직접 수정"])
+        backend.translate_final.assert_called_once()
+        self.assertTrue(backend.translate_final.call_args.kwargs["final_pass"])
+        self.assertEqual(backend.translate_final.call_args.args[0],"Hello. How are you?")

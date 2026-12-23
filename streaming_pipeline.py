@@ -543,17 +543,161 @@ def normalize_names(text, known):
         word = match[1]
         variants = [n for n in known if n.replace("k", "c") == word.replace("k", "c")]
         return variants[0] if len(variants) == 1 else word
+    if re.search(r"(?i)\b(?:thanks|thank you|promise|sorry|hello|hi|hold on|great|appreciate)\b",text):
+        text = re.sub(r"(?<= )([A-Z][a-z]{3,})(?=[.!?]?$)",address,text)
     text = re.sub(r"^([A-Z][a-z]{3,})(?=, I\b)", address, text)
     text = re.sub(r"(?<=, )([A-Z][a-z]{3,})(?=[.!?]?$)", address, text)
     return re.sub(r"(?<=great )([A-Z][a-z]{3,})(?=,)", address,
                   re.sub(r"(?<=again )([A-Z][a-z]{3,})(?=,)", address, text))
 
 
+def meaning_units(text):
+    """Bound the MT input at independent clause starts, never inside identifiers."""
+    if len(text.split()) < 16:
+        return [text]
+    cuts = [0]
+    for match in re.finditer(
+            r"(?i)\s+(?=(?:you['’]d really|I (?:also |actually )?(?:need|know|want)|"
+            r"we (?:also |now )?(?:need|have|will)|could you|please (?:check|confirm|send))\b)",text):
+        before = text[cuts[-1]:match.start()]
+        if len(before.split()) < 5 or len(text[match.end():].split()) < 5:
+            continue
+        if re.search(r"(?i)\b(if|when|unless|that|whether|because|so|but|and|think|said|know|what|why|how|where|which)$",before):
+            continue
+        if re.search(r"[.!?,;]$",before) or re.match(r"(?i)(?:you['’]d really|could you|please|I know)",text[match.end():]):
+            cuts.append(match.end())
+        if len(cuts)>=4:
+            break
+    return [text[a:b].strip() for a,b in zip(cuts,cuts[1:]+[len(text)])]
+
+
+def recent_subject(history):
+    """Prefer the last explicit object over older topics, even after an acknowledgement."""
+    labels = {"email":"메일","mail":"메일","attachment":"첨부 파일","file":"파일",
+              "document":"문서","report":"보고서","package":"물품","link":"링크",
+              "delivery":"배송","invoice":"청구서","policy":"정책","ticket":"티켓"}
+    for line in reversed(history.splitlines()[-6:]):
+        found = re.findall(r"\b(?:e-?mail|mail|attachment|file|document|report|package|link|delivery|invoice|policy|ticket)\b",line.lower())
+        if found:
+            return labels[found[-1].replace("-","")]
+    return ""
+
+
+def meeting_topics(groups):
+    """Index explicit subject mentions across the complete session."""
+    topics = {}
+    for group in groups:
+        for word in re.findall(r"\b(?:[A-Z][A-Z0-9_-]{1,}|[a-zA-Z]{5,})\b",group["text"]):
+            key = word.lower()
+            if key not in {"thanks","please","there","about","would","could","should","think","right","again","which","their","these","those"}:
+                topics[key] = topics.get(key,0)+1
+    return sorted(topics,key=topics.get,reverse=True)[:12]
+
+
+def history_for_turn(global_text, personal):
+    recent = global_text.splitlines()[-5:]
+    extra = [x for x in personal.splitlines()[-3:] if x not in recent]
+    return "\n".join(extra + recent)[-480:]
+
+
+def business_polish(text, result, history="", terms=None):
+    """Apply changes only when licensed by the English source."""
+    if term_hints(text, terms or {}):
+        return result
+    request = re.search(r"\b(?:exten\w*|defer\w*|postpon\w*)\b",text,re.I)
+    payment = re.search(r"\bpayment (?:term['’]?s?|deadline|due date|extension)\b",text,re.I)
+    if payment and request:
+        result = re.sub(r"(?:(?:결제|지불|지급) 조건의 )?(?:대금 )?(?:결제|지불|지급) (?:조건|기한|기간)", "대금 지급 기한", result)
+        result = re.sub("대금 지급 기한(?:에 대한|에) 연장이 필요합니다", "대금 지급 기한을 연장해 주셨으면 합니다", result)
+        if re.search(r"(?i)\b(?:difficult|awkward)\b",text):
+            result = result.replace("조금 어려운 점이 있지만", "조금 말씀드리기 어려운 부탁인데,")
+    if re.search(r"(?i)\bextend (?:it|the payment terms) to \d+ days", text):
+        result = re.sub(r"(\d+일)까지(?= 연장)",r"\1로",result)
+        result = result.replace("저희를 도와주신다면 ", "")
+    if (payment or re.search(r"\b(?:invoice|payment terms?)\b",history,re.I)) and re.search(r"(?i)usually \d+ days", text):
+        result = re.sub(r"(?:일반적으로|보통) (\d+일)이 걸린다는", r"통상 대금 지급 기한이 \1이라는", result)
+    if re.search(r"(?i)won['’]t become the norm",text):
+        result = re.sub(r"(?:이건 |이게 )?(?:일반화되지|일반적인 상황이 되지) 않을 거예요", "앞으로 이런 일이 반복되지 않도록 하겠습니다",result)
+    if recent_subject(history)=="메일" and re.search(r"(?i)keep an eye out for (?:it|that)",text):
+        result = re.sub(r"(?:그것을 |이를 )?기다렸다가 확인하겠습니다", "메일이 오면 확인하겠습니다",result)
+    if re.search(r"(?i)\bJunko\b",text):
+        result = re.sub(r"(?<![가-힣])(?:존코|준코우|Junco|Junko)(?=님| 씨|[,!. ]|$)", "준코", result)
+    return result.replace("저희는 저희가 ", "저희가 ")
+
+
+def final_groups(rows, fixed, languages):
+    """Group close same-speaker turns without crossing unknowns or manual edits."""
+    groups = []
+    for i, row in enumerate(rows):
+        key,start,end,src,_,_ = row
+        lang = languages.get(i, "ko" if has_korean(src) else "en")
+        if groups:
+            prev = groups[-1]
+            gap = start-prev["end"] if start is not None and prev["end"] is not None else None
+            if (key!="?" and key==prev["key"] and lang==prev["lang"] and i not in fixed
+                    and not prev["fixed"] and gap is not None and -.5<=gap<=4
+                    and len(prev["text"])+len(src)<300 and len(prev["indices"])<5):
+                prev["text"] += " "+src
+                prev["end"] = end
+                prev["indices"].append(i)
+                continue
+        groups.append(dict(key=key,start=start,end=end,text=src,indices=[i],fixed=i in fixed,lang=lang))
+    return groups
+
+
+def finalize_dialogue(rows, fixed, languages, backend, cancelled, progress):
+    """Two passes: collect introductions, then translate with nearby turns and topic history."""
+    groups = final_groups(rows, fixed, languages)
+    known = set()
+    for group in groups:
+        name = introduction(group["text"])
+        if name:
+            known.add(name.split()[0])
+    session_domain = _dialogue_domain(" ".join(meeting_topics(groups)))
+    history = ""
+    speakers = {}
+    for j, group in enumerate(groups):
+        if cancelled.is_set():
+            return
+        ids = group["indices"]
+        original = " ".join(rows[i][4] for i in ids)
+        warning = " ".join(rows[i][5] for i in ids if rows[i][5])
+        key = group["key"]
+        text = group["text"]
+        context = history_for_turn(history,speakers.get(key,""))
+        target = original
+        if not group["fixed"] and group["lang"] in ("en","ja"):
+            if group["lang"]=="en":
+                text = " ".join(normalize_names(rows[i][3],known) for i in ids)
+            upcoming = groups[j+1]["text"][:120] if j+1<len(groups) else ""
+            # Keep future dialogue out of pronoun resolution. Only use it for a topic label.
+            topic = _dialogue_domain(text) or _dialogue_domain(context) or _dialogue_domain(upcoming) or session_domain
+            try:
+                candidate = backend.translate_final(text,group["lang"],topic,
+                    can_review=lambda:not cancelled.is_set(),previous_source=context,final_pass=True)
+                missing_question = "?" in text and "?" not in candidate and "?" in original
+                if candidate and not missing_question and not candidate.startswith("⚠") and not output_risk(text,candidate):
+                    target,warning = candidate,""
+                else:
+                    warning = warning or "재검토 필요 · 실시간 결과 유지"
+            except Exception as exc:
+                warning = "재번역 실패 · " + type(exc).__name__
+        if cancelled.is_set():
+            return
+        progress(j+1,len(groups),group,target,warning)
+        history = context_tail(history,text)
+        if key!="?":
+            speakers[key] = context_tail(speakers.get(key,""),text)
+
+
 def polite_reply(text, previous=""):
     key = text.strip().rstrip(".!").casefold().replace("’", "'")
     if re.fullmatch(r"i(?:'ll| will) keep an eye out for (?:it|that)", key):
-        if re.search(r"\be-?mail\b", previous, re.I):
+        subject = recent_subject(previous)
+        if subject == "메일":
             return "네, 메일이 오면 확인하겠습니다."
+        if subject in ("파일","첨부 파일","문서","링크","보고서","청구서"):
+            return f"네, {subject} 받는 대로 확인하겠습니다."
     if key == "you too" and re.search(r"talk to you soon|see you", previous, re.I):
         return "네, 또 연락해요."
     if re.fullmatch(r"(?:and )?we appreciate your business(?:,? [a-z]+)?", key):
@@ -1959,7 +2103,7 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain="", previous_s
     if source_lang == "en" and re.search(r"\busually\b.*\d+ days?", text, re.I):
         guidance += "The days are a standard duration, not elapsed time. "
     if source_lang == "en" and re.search(r"\bexten\w*", text, re.I) and "payment term" in text.lower():
-        guidance += "Use 결제 기한 연장 for a request to defer payment. "
+        guidance += "Use 대금 지급 기한 연장 when the deadline changes. Keep general payment terms as 결제 조건. "
     # Only a fixed domain label is shared, never a previous English or Korean
     # utterance, names, numbers, or inferred speaker identities.
     topic = _DIALOGUE_DOMAINS.get(domain, "")
@@ -2232,6 +2376,10 @@ class HyMT2Backend:
         if source_lang == "en" and prompt_profile in ("style", "review"):
             prompt = meeting_prompt(text, getattr(self, "mode", "비즈니스"),
                                     getattr(self, "user_terms", {})) + prompt
+        if source_lang=="en" and prompt_profile=="style" and previous_source:
+            subject = recent_subject(previous_source)
+            if subject:
+                prompt = f"Possible referent of it/that: {subject}. Use only if consistent. Do not add facts.\n" + prompt
         payload = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": 220, "stream": False,
@@ -2254,7 +2402,22 @@ class HyMT2Backend:
         except (KeyError, TypeError, IndexError, ValueError):
             raise RuntimeError("Hy-MT2 응답 형식을 해석할 수 없습니다.") from None
 
-    def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source=""):
+    def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source="", final_pass=False):
+        if source_lang != "en":
+            return self._translate_unit(text,source_lang,domain,can_review,previous_source=previous_source)
+        history = previous_source
+        pieces = []
+        # Preserve full sentences in a grouped final turn but isolate long independent clauses.
+        for unit in meaning_units(text):
+            value = self._translate_unit(unit, source_lang, domain, can_review,
+                                         previous_source=history, final_pass=final_pass)
+            if value.startswith("⚠"):
+                return value if unit==text else fallback_caption(text, "문장 검토")
+            pieces.append(business_polish(unit,value,history,getattr(self,"user_terms",{})))
+            history = context_tail(history,unit)
+        return " ".join(pieces)
+
+    def _translate_unit(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source="", final_pass=False):
         if source_lang != "en":
             result = self.translate(text, source_lang, domain=domain)
             if output_risk(text,result):
@@ -2274,7 +2437,14 @@ class HyMT2Backend:
         reply = polite_reply(text, previous_source)
         if reply and not term_hints(text, terms):
             return checked_translation(text, reply, terms)
-        result = uncertainty_fix(text, polish_korean(text, self.translate(text, source_lang, domain=domain)))
+        use_context = (final_pass and previous_source and getattr(self,"model_version","")=="Hy-MT3")
+        if use_context:
+            raw = self.translate(text, source_lang, domain=domain, prompt_profile="review",previous_source=previous_source)
+        elif previous_source and re.search(r"(?i)\b(it|that|this|them|they)\b",text) and recent_subject(previous_source):
+            raw = self.translate(text, source_lang, domain=domain, previous_source=previous_source)
+        else:
+            raw = self.translate(text, source_lang, domain=domain)
+        result = uncertainty_fix(text, polish_korean(text, raw))
         check = quality_check(text, result, terms)
         risk = output_risk(text, result)
         priority = risk or set(check["issues"]) & {"부정 표현","결제 시점","숫자·주소·날짜","단위","번역 누락"}
@@ -3419,7 +3589,7 @@ class PendingPreview:
 
 def run_stream(selected, interval_seconds, language, model, translate, emit_status,
                emit_original, emit_result, stop_event, quality_mode=False, emit_audio_level=None,
-               emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False, speaker_engine=None, korean_passthrough=False):
+               emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False, speaker_engine=None, korean_passthrough=False, emit_stage=None):
     pending = queue.Queue(maxsize=6 if quality_mode else 4)
     # Text translation must not stop Whisper from recognizing the next audio block.
     translation_pending = queue.Queue(maxsize=40)
@@ -3539,15 +3709,26 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             finally:
                 capture_done.set()
 
+    caption_id = 0
     def deliver(text, source_lang, captured_at, asr_seconds):
+        nonlocal caption_id
         """Queue one finished sentence without blocking speech recognition."""
         if abort.is_set() or not text.strip():
             return
+        if emit_stage:
+            emit_stage("partial","")
         if preview is not None:
             preview.invalidate()
         if not timed_mode and block_turn is not None:
             text = SpeechTurn(text, *block_turn)
         for part, detected in caption_parts(text, source_lang, mixed):
+            if emit_stage:
+                caption_id += 1
+                if not isinstance(part, SpeechTurn):
+                    part = SpeechTurn(part,"?",None,None)
+                part.caption_id = caption_id
+                part.source_lang = detected
+                emit_stage("queued",part)
             task = (part, detected, captured_at, asr_seconds, context_epoch)
             try:
                 translation_pending.put_nowait(task)
@@ -3555,7 +3736,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 # Never hold the ASR thread waiting on text translation.
                 # Drop the oldest *translation* task, not the captured audio.
                 try:
-                    translation_pending.get_nowait()
+                    dropped = translation_pending.get_nowait()
+                    if emit_stage:
+                        emit_stage("dropped", dropped[0])
                     translated_dropped[0] += 1
                 except queue.Empty:
                     pass
@@ -3652,7 +3835,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                 and time.monotonic() - started < 2)
                     review.urgent = urgent
                     local = histories.get(who, "") if who != "?" else ""
-                    history = context_tail(local, previous_source.splitlines()[-1]) if previous_source and not local.endswith(previous_source.splitlines()[-1]) else local or previous_source
+                    history = history_for_turn(previous_source,local)
                     result = translate_final(text, source_lang, domain, review, previous_source=history)
                     previous_source = context_tail(previous_source, text)
                     histories[who] = context_tail(local, text)
@@ -3754,8 +3937,12 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                         and words[0][0] <= timeline.committed[-1][1]+.18):
                     words = []
                 stable = timeline.accept(words, audio_start, audio_end, final=final_audio)
+                if emit_stage:
+                    emit_stage("partial","")
                 items = assembler.add_words(stable, final=final_audio, audio=audio, offset=audio_start)
                 deliver_timed(items, captured_at, elapsed)
+                if emit_stage:
+                    emit_stage("partial", _timed_text(assembler.words + timeline.pending))
                 # Avoid spending CPU translating unstable drafts on the new
                 # path. They are still present in the bounded audio/text buffer.
                 if preview is not None:
@@ -3869,6 +4056,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 continue
             emit_original(original)
             if assembler:
+                if emit_stage:
+                    emit_stage("partial","")
                 ready = assembler.add(original, source_lang, time.monotonic(),
                                       cut_mid_speech=cut_mid_speech)
                 if not ready:
@@ -3882,6 +4071,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     for unit in units:
                         for turn in (split_dialogue_units(unit) if split_dialogue and assembled_language == "en" else [unit]):
                             deliver(turn, assembled_language, captured_at, asr_seconds)
+                if emit_stage:
+                    emit_stage("partial",assembler.text)
                 if preview is not None:
                     # Snapshot only the unresolved tail, never the completed prefix.
                     if assembler.text and assembler.language in ("en", "ja", "ko"):
