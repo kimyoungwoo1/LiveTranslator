@@ -47,3 +47,38 @@ class ConversationUI(unittest.TestCase):
             self.assertNotIn("준코",shown)
             chat.reset()
             self.assertFalse(chat.rows)
+            chat.sides.set(True)
+            Turn.speaker = "A"
+            Turn.start,Turn.end=0,1
+            chat.append(Turn("Hello"),"안녕")
+            Turn.speaker = "?"
+            Turn.start,Turn.end=1,1.2
+            chat.append(Turn("Well"),"글쎄")
+            Turn.speaker = "A"
+            Turn.start,Turn.end=1.3,2
+            chat.append(Turn("Here"),"여기")
+            self.assertEqual(chat.rows[1][0],"A")
+            chat.merge("A","B")
+            self.assertTrue(chat.box.tag_ranges("right"))
+            chat.replace_row(1,"C","Okay.","네.")
+            self.assertEqual(chat.rows[1][0],"C")
+            chat.reconcile({"C":"B"},{})
+            self.assertEqual(chat.rows[1][0],"C")
+            owner = app.App.__new__(app.App)
+            owner.session_record_path = Path(tmp)/"record.txt"
+            owner.session_record_path.write_bytes(b"header\n")
+            owner.session_ko_lines = []
+            owner._saved_rows = {}
+            owner.save_enabled = MagicMock()
+            owner.save_enabled.get.return_value = True
+            owner.overlay_text = MagicMock()
+            owner.status = MagicMock()
+            owner.conversation = chat
+            chat.owner=owner
+            owner.save_transcript("[B] Here","여기")
+            chat.replace_row(2,"D","Next","다음")
+            self.assertIn("화자 D",owner.session_record_path.read_text(encoding="utf8"))
+            self.assertEqual(owner.session_ko_lines,["다음"])
+            owner.session_record_path.write_bytes(b"manual")
+            chat.replace_row(2,"E","More","더")
+            self.assertEqual(owner.session_record_path.read_bytes(),b"manual")

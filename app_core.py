@@ -241,7 +241,14 @@ class Conversation:
     palette = dict(zip("ABCDEFGH?", ("#82bcff", "#5ce1b5", "#ffc47d", "#d5a6ff",
                                       "#ff97b2", "#72dff3", "#d4e879", "#f3ad97", "#c0c9d8")))
 
-    def __init__(self, parent, colors):
+    def __init__(self, parent, colors, owner=None):
+        self.owner = owner
+        settings = getattr(owner,"settings",{})
+        self.limit = tk.StringVar(value=settings.get("speaker_limit","자동"))
+        self.ai = tk.BooleanVar(value=settings.get("speaker_ai",True))
+        self.sides = tk.BooleanVar(value=settings.get("speaker_sides",False))
+        self.engine = tk.StringVar(value="AI 모델 설치 후 사용 가능" if not (APP_DIR/"voices"/"voxceleb_resnet34.onnx").exists() else "설치됨 · 녹음 시 확인")
+
         row = ttk.Frame(parent, style="LTCard.TFrame", padding=(8, 5))
         row.pack(fill="x")
         self.filter = tk.StringVar(value="전체")
@@ -252,6 +259,8 @@ class Conversation:
         ttk.Label(row, text="검색", style="LTCardMuted.TLabel").pack(side="left")
         ttk.Entry(row, textvariable=self.query, width=19).pack(side="left", padx=6)
         ttk.Button(row, text="전체 보기", command=self.show_all, style="LT.TButton").pack(side="left")
+        ttk.Button(row,text="화자 관리",command=self.manage,style="LT.TButton").pack(side="left",padx=4)
+        ttk.Checkbutton(row,text="좌우 배치",variable=self.sides,command=self.refresh).pack(side="left")
         self.count = ttk.Label(row, style="LTCardMuted.TLabel")
         self.count.pack(side="right")
         self.pending = ttk.Label(parent, text="화자는 음성으로 추정합니다 · 영어 품질 우선 권장",
@@ -270,11 +279,15 @@ class Conversation:
         self.box.tag_configure("source", foreground="#b6c6dc", font=("Malgun Gothic", 10), spacing1=3)
         self.box.tag_configure("target", spacing3=6)
         self.box.tag_configure("warning", foreground="#ffc779", font=("Malgun Gothic", 10))
+        self.box.tag_configure("right", justify="right", lmargin1=80, lmargin2=80)
+        self.box.tag_configure("left", justify="left", rmargin=80)
+        self.box.bind("<Double-Button-1>",self.edit)
         self.reset()
         self.filter.trace_add("write", self.refresh)
         self.query.trace_add("write", self.refresh)
 
     def reset(self):
+        self.conf, self.fixed, self.alias = [], set(), {}
         self.rows, self.names, self.auto, self.seen = [], {}, set(), []
         self.choices.configure(values=["전체"])
         self.show_all()
@@ -306,7 +319,156 @@ class Conversation:
         if name is not None:
             self.names[key] = " ".join(name.split())[:32]
             self.auto.discard(key)
-            self.refresh()
+            self.changed()
+
+    def changed(self):
+        ids = sorted({r[0] for r in self.rows})
+        self.seen = ids
+        self.choices.configure(values=["전체"] + ["화자 "+k if k!="?" else "미확인 ?" for k in ids])
+        if self.filter.get()[-1:] not in ids:
+            self.filter.set("전체")
+        self.refresh()
+        if self.owner:
+            self.owner.sync_dialogue()
+
+    def merge(self, old, new):
+        if old == new or old not in self.palette or new not in self.palette or "?" in (old,new):
+            return
+        if new in self.alias:
+            return
+        self.alias[old] = new
+        for k,v in list(self.alias.items()):
+            if v == old:
+                self.alias[k] = new
+        if old in self.names and new not in self.names:
+            self.names[new] = self.names[old]
+            if old in self.auto:
+                self.auto.add(new)
+        for i,row in enumerate(self.rows):
+            if row[0] == old and i not in self.fixed:
+                self.rows[i] = (new,*row[1:])
+                self.conf[i] = "병합"
+        self.changed()
+
+    def reconcile(self, merges, updates):
+        for old,new in sorted(merges.items(),reverse=True):
+            if old not in self.alias and old not in self.names and old in self.seen:
+                self.merge(old,self.alias.get(new,new))
+        modified = False
+        for i,row in enumerate(self.rows):
+            key = updates.get(row[1:3])
+            if key and row[0]=="?" and i not in self.fixed:
+                self.rows[i] = (self.alias.get(key,key),*row[1:])
+                self.conf[i] = "AI 재분류"
+                modified = True
+        if modified:
+            self.changed()
+
+    def resolve_neighbors(self):
+        modified = False
+        for i in range(max(1,len(self.rows)-3),len(self.rows)-1):
+            a,b,c = self.rows[i-1:i+2]
+            if i in self.fixed or b[0] != "?" or a[0] == "?" or a[0] != c[0]:
+                continue
+            if None in (a[2],b[1],b[2],c[1]) or c[1]-a[2] > 2.3:
+                continue
+            # Do not assign a likely interjection to the person it answers.
+            if a[3].endswith("?") or re.fullmatch(r"(?i)(yes|no|exactly|right|sure|okay|great)[!.]?", b[3]):
+                continue
+            self.rows[i] = (a[0], *b[1:])
+            self.conf[i] = "문맥 추정"
+            modified = True
+        return modified
+
+    def manage(self):
+        win = tk.Toplevel(self.box)
+        win.title("화자 관리")
+        win.transient(self.box.winfo_toplevel())
+        win.grab_set()
+        panel = ttk.Frame(win, padding=18)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="다음 녹음에 적용 · 예상 화자 수 (상한)").pack(anchor="w")
+        ttk.Combobox(panel, textvariable=self.limit, values=["자동"]+list("12345678"),
+                     state="readonly").pack(anchor="w", pady=6)
+        ttk.Checkbutton(panel, text="설치된 WeSpeaker 모델 사용", variable=self.ai).pack(anchor="w")
+        ttk.Label(panel, textvariable=self.engine).pack(anchor="w")
+        if self.owner:
+            ttk.Button(panel, text="AI 모델 설치 / 검증 (약 26.5 MB)", command=self.owner.install_voice).pack(anchor="w", pady=6)
+        ttk.Separator(panel).pack(fill="x", pady=10)
+        ttk.Label(panel, text="현재 대화 · 화자 선택 후 이름 변경 또는 병합").pack(anchor="w")
+        ids = [k for k in self.seen if k != "?" and k not in self.alias]
+        for key in ids:
+            ttk.Label(panel, text=self.label(key) + f"   {sum(r[0]==key for r in self.rows)}개").pack(anchor="w")
+        row = ttk.Frame(panel)
+        row.pack(anchor="w", pady=8)
+        left = ttk.Combobox(row, values=ids, width=5, state="readonly")
+        left.pack(side="left")
+        if ids:
+            left.current(0)
+        def change_name():
+            if left.get():
+                self.filter.set("화자 "+left.get())
+                self.rename()
+        ttk.Button(row, text="이름 변경", command=change_name).pack(side="left")
+        ttk.Label(row, text="   →   ").pack(side="left")
+        right = ttk.Combobox(row, values=ids, width=5, state="readonly")
+        right.pack(side="left")
+        def combine():
+            a,b = left.get(),right.get()
+            if a and b and a!=b and messagebox.askyesno("화자 병합", f"화자 {a}를 {b}로 합칠까요? 직접 지정한 발화는 유지됩니다.", parent=win):
+                self.merge(a,b)
+                win.destroy()
+        ttk.Button(row, text="병합", command=combine).pack(side="left")
+        ttk.Label(panel, text="발화를 더블클릭하면 화자와 문장을 수정할 수 있습니다.").pack(anchor="w")
+        ttk.Button(panel, text="닫기", command=win.destroy).pack(anchor="e", pady=8)
+
+    def replace_row(self, i, key, source, target, warning=""):
+        if key not in self.palette or not source.strip() or not target.strip():
+            return
+        before = self.rows[i]
+        self.rows[i] = (key, before[1], before[2], source.strip(), target.strip(), warning)
+        self.fixed.add(i)
+        self.conf[i] = "직접 지정"
+        self.changed()
+
+    def edit(self, event):
+        tags = self.box.tag_names(f"@{event.x},{event.y}")
+        i = next((int(t[4:]) for t in tags if t.startswith("msg_")), None)
+        if i is None:
+            return
+        record = self.rows[i]
+        key,start,_,source,target,warning = record
+        win = tk.Toplevel(self.box)
+        win.title("발화 수정 · " + self.stamp(start))
+        win.transient(self.box.winfo_toplevel())
+        win.grab_set()
+        who = ttk.Combobox(win, values=[k for k in self.palette if k not in self.alias],state="readonly")
+        who.set(key)
+        who.pack(anchor="w", padx=12, pady=8)
+        def field(label, value):
+            ttk.Label(win,text=label).pack(anchor="w",padx=12)
+            widget = tk.Text(win,width=62,height=5,wrap="word")
+            widget.insert("1.0", value)
+            widget.pack(fill="both",expand=True,padx=12,pady=6)
+            return widget
+        src, dst = field("원문", source),field("번역",target)
+        msg = tk.StringVar(value=warning)
+        ttk.Label(win,textvariable=msg).pack(anchor="w",padx=12)
+        def save():
+            if i>=len(self.rows) or self.rows[i] is not record:
+                messagebox.showwarning("변경 감지","발화가 변경되었습니다. 다시 열어 주세요.",parent=win)
+                win.destroy()
+                return
+            x,y=src.get("1.0","end-1c").strip(),dst.get("1.0","end-1c").strip()
+            if not x or not y:
+                return
+            self.replace_row(i,who.get(),x,y,msg.get() if y==target or msg.get().startswith("⚠") and y==x else "")
+            win.destroy()
+        if self.owner:
+            ttk.Button(win,text="로컬 Hy-MT 재번역",command=lambda:self.owner.retry_line(
+                src.get("1.0","end-1c").strip(),i,win,dst,msg)).pack(side="left",padx=12,pady=10)
+        ttk.Button(win,text="저장",command=save).pack(side="right",padx=12,pady=10)
+        return "break"
 
     def matches(self, row):
         key, _, _, source, target, _ = row
@@ -317,13 +479,21 @@ class Conversation:
 
     def append(self, source, translation):
         key = getattr(source, "speaker", "?")
+        key = self.alias.get(key,key)
         start = getattr(source, "start", None)
         end = getattr(source, "end", start)
         if key not in self.seen:
             self.seen.append(key)
             self.choices.configure(values=["전체"] + ["화자 "+k if k != "?" else "미확인 ?" for k in sorted(self.seen)])
         intro = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", source)
+        renamed = False
+        if intro and key != "?":
+            same = next((k for k,name in self.names.items() if name == (intro[1] or intro[2]) and k not in self.alias), None)
+            if same and same != key and key not in self.names:
+                self.merge(key,same)
+                key = same
         if key != "?" and key not in self.names and intro:
+            renamed = True
             self.names[key] = intro[1] or intro[2]
             self.auto.add(key)
             self.refresh()
@@ -332,17 +502,20 @@ class Conversation:
             warning, target = "", translation
         row = (key, start, end, str(source), target, warning)
         self.rows.append(row)
-        if self.matches(row):
+        self.conf.append(getattr(source,"confidence","추정" if key!="?" else "미확인"))
+        if self.resolve_neighbors() or renamed:
+            self.changed()
+        elif self.matches(row):
             at_bottom = self.box.yview()[1] >= .98
             self.box.configure(state="normal")
-            self.draw(row)
+            self.draw(row,len(self.rows)-1)
             self.box.configure(state="disabled")
             if at_bottom:
                 self.box.see("end")
         else:
             self.previous = None
         self.count.configure(text=f"{self.visible} / {len(self.rows)} 발화")
-        self.pending.configure(text="")
+        self.pending.configure(text="더블클릭 · 화자/문장 수정 및 재번역")
         return self.label(key) + "  " + self.stamp(start), ("⚠ " if warning else "") + target
 
     @staticmethod
@@ -352,18 +525,22 @@ class Conversation:
         minutes, seconds = divmod(int(start), 60)
         return f"{minutes:02d}:{seconds:02d}"
 
-    def draw(self, row):
+    def draw(self, row, index):
+        begin = self.box.index("end-1c")
         key, start, end, source, target, warning = row
         prev = self.previous
         if not (prev and key != "?" and prev[0] == key and start is not None
                 and prev[2] is not None and 0 <= start-prev[2] <= 3):
-            self.box.insert("end", "●  " + self.label(key) + "    " + self.stamp(start) + "\n", (key,))
+            self.box.insert("end", "●  " + self.label(key) + "    " + self.stamp(start) + "   · " + self.conf[index] + "\n", (key,))
         else:
-            self.box.insert("end", self.stamp(start) + "   ", ("source",))
+            self.box.insert("end", self.stamp(start) + " · " + self.conf[index] + "   ", ("source",))
         self.box.insert("end", source+"\n", ("source",))
         if warning:
             self.box.insert("end", warning+"\n", ("warning",))
         self.box.insert("end", target+"\n", ("target",))
+        self.box.tag_add(f"msg_{index}", begin, "end-1c")
+        if self.sides.get() and key!="?":
+            self.box.tag_add("right" if key in "BDFH" else "left",begin,"end-1c")
         self.previous = row
         self.visible += 1
 
@@ -371,9 +548,9 @@ class Conversation:
         self.previous, self.visible = None, 0
         self.box.configure(state="normal")
         self.box.delete("1.0", "end")
-        for row in self.rows:
+        for i,row in enumerate(self.rows):
             if self.matches(row):
-                self.draw(row)
+                self.draw(row,i)
             else:
                 self.previous = None
         self.box.configure(state="disabled")
@@ -427,6 +604,7 @@ class App:
         self.capture_started_at = None
         self.last_original_at = None
         self.session_started_at = None
+        self._saved_rows = {}
         self.session_record_path = None
         self.session_summary_path = None
         self.session_ko_lines = []
@@ -445,7 +623,11 @@ class App:
             return {}
 
     def persist(self):
+        if hasattr(self,"conversation"):
+            self.settings.update(speaker_limit=self.conversation.limit.get(), speaker_ai=self.conversation.ai.get(),
+                                 speaker_sides=self.conversation.sides.get())
         SETTINGS.write_text(json.dumps({
+            **{k:v for k,v in self.settings.items() if k in ("speaker_limit","speaker_ai","speaker_sides")},
             "meeting_mode": self.meeting_mode.get() if hasattr(self, "meeting_mode") else self.settings.get("meeting_mode", "비즈니스"),
             "user_terms": self.settings.get("user_terms", {}),
             "language": self.language.get(), "model": self._recognition_options()[0],
@@ -787,7 +969,7 @@ class App:
         views.pack(fill="both", expand=True, pady=(0, 7))
         page = ttk.Frame(views, style="LTCard.TFrame")
         views.add(page, text="  화자별 대화  ")
-        self.conversation = Conversation(page, colors)
+        self.conversation = Conversation(page, colors, self)
         transcript = ttk.Panedwindow(views, orient="vertical")
         views.add(transcript, text="  원문 / 번역 분할  ")
         self.transcript_splitter = transcript
@@ -963,6 +1145,114 @@ class App:
                 continue
         raise OSError("번역 세션 기록 파일을 생성할 수 없습니다.")
 
+    def install_voice(self):
+        if getattr(self, "_voice_busy", False):
+            return
+        from streaming_pipeline import SpeakerEncoder
+        self._voice_busy = True
+        self.conversation.engine.set("설치 준비 중…")
+        def job():
+            try:
+                model = SpeakerEncoder(APP_DIR/"voices", lambda x:self.events.put(("voice_info",x)))
+                probe = np.sin(np.arange(16000,dtype="float32")*.09)*.1
+                if model(probe) is None:
+                    raise RuntimeError("화자 모델 출력 검증 실패")
+                self.events.put(("voice_done", (True,"WeSpeaker 준비 완료 · 다음 녹음부터 적용")))
+            except Exception as exc:
+                self.events.put(("voice_done", (False,"기본 추정 사용 · "+str(exc)[:100])))
+        threading.Thread(target=job,daemon=True).start()
+
+    def retry_line(self, source, index, win, field, msg):
+        if not source:
+            return
+        if self.running or self.summary_running or self._translation_compare_busy or self._hym_install_busy:
+            messagebox.showinfo("재번역", "녹음·요약·모델 작업이 끝난 후 다시 시도하세요.",parent=win)
+            return
+        from streaming_pipeline import HyMT2Backend, hym_ready
+        version = self._selected_hym_version()
+        folder, server = hym_config(self.settings, version)
+        if not hym_ready(folder,server,model_version=version):
+            messagebox.showinfo("재번역", "선택한 Hy-MT 모델을 먼저 설치하세요.",parent=win)
+            return
+        lang = getattr(self, "session_language", "en")
+        lang = "ja" if lang=="ja" or re.search("[ぁ-ヿ]",source) else "en"
+        key = self.conversation.rows[index][0]
+        context = "\n".join(r[3] for r in self.conversation.rows[:index] if r[0]==key)[-480:]
+        self._translation_compare_busy = True
+        msg.set("로컬 재번역 중…")
+        def job():
+            backend = None
+            try:
+                backend = HyMT2Backend(folder,server_path=server,model_version=version)
+                backend.user_terms = dict(self.settings.get("user_terms",{}))
+                backend.mode = self.settings.get("meeting_mode","비즈니스")
+                backend.start(threading.Event(),lambda _:None)
+                result = backend.translate_final(source,lang,can_review=lambda:True,previous_source=context)
+                self.events.put(("line_done",(win,field,msg,result,None)))
+            except Exception as exc:
+                self.events.put(("line_done",(win,field,msg,None,str(exc)[:125])))
+            finally:
+                if backend:
+                    backend.stop()
+        threading.Thread(target=job,daemon=True).start()
+
+    def sync_dialogue(self):
+        """Replace only entries we wrote. Refuse to overwrite external edits."""
+        chat = self.conversation
+        if chat.rows:
+            key,start,_,_,target,warning = chat.rows[-1]
+            self._last_confirmed_overlay = chat.label(key)+"  "+chat.stamp(start)+"  "+("⚠ " if warning else "")+target
+            self.overlay_text.config(text=self._last_confirmed_overlay)
+        entries = getattr(self,"_saved_rows",{})
+        if not entries or not self.session_record_path:
+            return
+        path = self.session_record_path
+        try:
+            original = path.read_bytes()
+            edits = []
+            for idx,(offset,old,line) in sorted(entries.items()):
+                if idx>=len(chat.rows):
+                    continue
+                if original[offset:offset+len(old)] != old:
+                    raise OSError("외부에서 변경된 기록은 덮어쓰지 않습니다.")
+                key,start,_,source,target,warning = chat.rows[idx]
+                stamp = old.splitlines()[0].decode("utf-8")
+                label = chat.label(key)+"  "+chat.stamp(start)
+                translation = (warning+" · " if warning else "")+target
+                new = self.record_block(stamp,f"[{label}] {source}",translation)
+                edits.append((idx,offset,old,new,line,translation))
+            if not any(old!=new for _,_,old,new,_,_ in edits):
+                return
+            chunks, pos, shift = [],0,0
+            updated = {}
+            for idx,offset,old,new,line,translation in edits:
+                chunks.extend([original[pos:offset],new])
+                updated[idx] = (offset+shift,new,line)
+                shift += len(new)-len(old)
+                pos = offset+len(old)
+            chunks.append(original[pos:])
+            import tempfile
+            with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as out:
+                temp = Path(out.name)
+                out.write(b"".join(chunks))
+            try:
+                if path.read_bytes()!=original:
+                    raise OSError("기록 파일이 변경되었습니다.")
+                os.replace(temp,path)
+            finally:
+                temp.unlink(missing_ok=True)
+            entries.update(updated)
+            for _,_,_,_,line,translation in edits:
+                self.session_ko_lines[line] = "" if translation.startswith("⚠") else translation
+            self.status.set("화자별 대화 및 TXT 반영 완료 · 기존 요약은 유지됩니다.")
+        except OSError as exc:
+            self.status.set(f"기록 수정 실패 · {exc}")
+
+    @staticmethod
+    def record_block(stamp,original,translated):
+        return (f"{stamp}\n[원문]\n{original.strip()}\n[한국어 번역]\n{translated.strip()}\n"
+                + "-"*48+"\n\n").encode("utf-8")
+
     def save_transcript(self, original, translated):
         """Keep each translated English/Japanese sentence next to its Korean."""
         if not self.save_enabled.get():
@@ -974,14 +1264,13 @@ class App:
         try:
             if self.session_record_path is None:
                 self._create_transcript_session()
-            with self.session_record_path.open("a", encoding="utf-8") as handle:
-                handle.write(
-                    f"[{datetime.datetime.now():%H:%M:%S}]\n"
-                    f"[원문]\n{original.strip()}\n"
-                    f"[한국어 번역]\n{translated.strip()}\n"
-                    + "-" * 48 + "\n\n"
-                )
-            self.session_ko_lines.append(translated.strip())
+            block = self.record_block(f"[{datetime.datetime.now():%H:%M:%S}]",original,translated)
+            with self.session_record_path.open("ab") as handle:
+                offset = handle.tell()
+                handle.write(block)
+            if hasattr(self,"conversation") and self.conversation.rows:
+                self._saved_rows[len(self.conversation.rows)-1] = (offset,block,len(self.session_ko_lines))
+            self.session_ko_lines.append("" if translated.startswith("⚠") else translated.strip())
         except OSError as exc:
             self.save_enabled.set(False)
             self.status.set(f"TXT 기록 저장 실패 · 저장 옵션 해제됨: {exc}")
@@ -1132,6 +1421,7 @@ class App:
     def clear_output(self):
         """Clear displayed captions without stopping capture or deleting TXT logs."""
         if hasattr(self, "conversation"):
+            self._saved_rows = {}
             self.conversation.reset()
             self.conversation.pending.configure(text="")
         self.original.delete("1.0", "end")
@@ -1937,9 +2227,13 @@ class App:
         # even if it was the Windows default on this very first run.
         self.remember_selected_device()
         if hasattr(self, "conversation"):
+            self._saved_rows = {}
             self.conversation.reset()
             self.conversation.pending.configure(text="화자 추정 중 · 짧은 발화는 미확인으로 표시됩니다")
+        if hasattr(self,"conversation"):
+            self._voice_options = (self.conversation.limit.get(),self.conversation.ai.get())
         self.session_started_at = datetime.datetime.now()
+        self._saved_rows = {}
         self.session_record_path = None
         self.session_summary_path = None
         self.session_ko_lines = []
@@ -2033,7 +2327,21 @@ class App:
                 candidate = translators[lang].translate(original)
                 return guard_argos_quantity(original, candidate)
 
+            from streaming_pipeline import SessionVoices, SpeakerEncoder
+            limit,enabled = getattr(self,"_voice_options",("자동", True))
+            encoder = None
+            state = "기본 음성 추정"
+            if enabled:
+                try:
+                    encoder = SpeakerEncoder(APP_DIR/"voices")
+                    state = "WeSpeaker · 로컬 AI"
+                except Exception as exc:
+                    state += " · "+str(exc)[:80]
+            self.events.put(("voice_info",state))
+            voices = SessionVoices(8 if limit=="자동" else int(limit),encoder,
+                                   lambda text:self.events.put(("voice_info",text)))
             skipped_audio, skipped_translation = run_stream(
+                speaker_engine=voices,
                 selected=selected,
                 interval_seconds=seconds,
                 language=language,
@@ -2054,6 +2362,7 @@ class App:
                 if engine in ("hymt", "argos") else None,
                 stop_event=self.stop_signal,
             )
+            self.events.put(("speaker_review", voices.reconciliation()))
             diagnostics = (
                 f"Whisper {model_name} · 기본 구간 {seconds}초 · "
                 f"처리 중 건너뛴 음성 {skipped_audio}개 · 번역 {skipped_translation}개"
@@ -2222,6 +2531,28 @@ class App:
                     self._model_loading_started = None
                     self._model_loading_name = None
                     self.status.set(f"오류: {data}")
+                elif kind == "speaker_review":
+                    self.conversation.reconcile(*data)
+                elif kind == "voice_info":
+                    self.conversation.engine.set(data)
+                elif kind == "voice_done":
+                    self._voice_busy = False
+                    self.conversation.engine.set(data[1])
+                    if data[0]:
+                        self.conversation.ai.set(True)
+                    self.status.set(data[1])
+                elif kind == "line_done":
+                    self._translation_compare_busy = False
+                    win,field,msg,result,error = data
+                    if win.winfo_exists():
+                        if error:
+                            msg.set(error)
+                        else:
+                            warning,sep,target = result.partition(" · ")
+                            bad = sep and warning.startswith("⚠")
+                            field.delete("1.0","end")
+                            field.insert("1.0",target if bad else result)
+                            msg.set(warning if bad else "재번역 완료 · 저장을 눌러 적용하세요.")
                 elif kind == "original":
                     self.last_original_at = time.monotonic()
                     self.original.insert("end", data + "\n")

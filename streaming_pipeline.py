@@ -2257,6 +2257,8 @@ class HyMT2Backend:
     def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source=""):
         if source_lang != "en":
             result = self.translate(text, source_lang, domain=domain)
+            if output_risk(text,result):
+                return fallback_caption(text,output_risk(text,result))
             if (self.model_version == "Hy-MT3" and len(text) <= 180
                     and any(_review_flags(text, result)) and can_review()):
                 try:
@@ -2836,6 +2838,8 @@ def output_risk(source, result):
     """Reject model boilerplate and language drift before display or history."""
     if not result.strip():
         return "빈 번역"
+    if len(source.split())<=2 and len(result.split())>=9:
+        return "과도한 확장"
     if len(result) > max(42, len(source)*2.4 + 15):
         return "길이 이상"
     if any(token not in source for token in re.findall(r"\[[^\]\n]{1,60}\]|\{[^{}\n]{1,60}\}|<[^>\n]{1,60}>", result)):
@@ -2878,6 +2882,11 @@ class SessionVoices:
     def __init__(self, limit=8, encoder=None, report=lambda msg: None):
         self.limit, self.encoder, self.report = max(1,min(8,int(limit))), encoder, report
         self.anchors = {}
+        self.samples = {}
+        self.unresolved = {}
+        self.votes = {}
+        self.merges = {}
+
         self.certainty = "미확인"
         self.centers = []
         self.audio = None
@@ -2931,6 +2940,40 @@ class SessionVoices:
         return abs(a[0]-b[0]) + .075 * np.mean(abs(a[1]-b[1]))
 
     def assign(self, start, end, text=""):
+        self.last_vector = None
+        key = self.classify(start,end,text)
+        if self.encoder and self.last_vector is not None:
+            if key == "?":
+                self.unresolved[(start,end)] = self.last_vector
+                if len(self.unresolved)>512:
+                    self.unresolved.pop(next(iter(self.unresolved)))
+            else:
+                self.samples[key] = self.samples.get(key,0)+1
+                # Merge only after several independent, close centroid matches.
+                for other in range(len(self.centers)):
+                    label = chr(65+other)
+                    if label==key or min(self.samples.get(label,0),self.samples[key])<3:
+                        continue
+                    a,b = sorted((key,label))
+                    if a in self.anchors.values() and b in self.anchors.values():
+                        continue
+                    sim = float(self.centers[ord(key)-65] @ self.centers[other])
+                    pair = (a,b)
+                    self.votes[pair] = self.votes.get(pair,0)+1 if sim>.78 else 0
+                    if self.votes[pair]>=3:
+                        self.merges[b]=a
+        return key
+
+    def reconciliation(self):
+        updates = {}
+        if self.encoder and self.centers:
+            for span,vector in self.unresolved.items():
+                scores = sorted(((float(c @ vector),chr(65+i)) for i,c in enumerate(self.centers)),reverse=True)
+                if scores[0][0]>.55 and (len(scores)==1 or scores[0][0]-scores[1][0]>.13):
+                    updates[span]=scores[0][1]
+        return self.merges,updates
+
+    def classify(self, start, end, text=""):
         self.certainty = "미확인"
         name = introduction(text)
         if name and name in self.anchors:
@@ -2945,12 +2988,16 @@ class SessionVoices:
                 self.encoder = None
                 self.centers.clear()
                 self.anchors.clear()
+                self.merges.clear()
+                self.unresolved.clear()
                 self.report(f"화자 AI 오류 · 기본 추정 사용 ({type(exc).__name__})")
         if self.encoder is None:
             feature = self.signature(clip)
         if feature is None:
             return "?"
         neural = self.encoder is not None
+        if neural:
+            self.last_vector = feature
         distances = [float(1 - feature @ v) if neural else self.distance(feature,v)
                      for v in self.centers]
         short = end-start < .8
@@ -3104,7 +3151,7 @@ def clean_decode(words, audio, offset):
         left = max(0, round((word[0]-offset)*16000)-320)
         right = max(0, round((word[1]-offset)*16000)+320)
         pcm = audio[left:right]
-        if word[3] < .55 and len(pcm) and float(np.mean(pcm**2)) < 2.5e-7:
+        if word[3] < .55 and len(pcm) and hasattr(pcm, "dtype") and float(np.mean(pcm**2)) < 2.5e-7:
             continue
         kept.append(word)
     return kept
