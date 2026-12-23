@@ -113,6 +113,8 @@ class ConversationUI(unittest.TestCase):
             c.caption_id=3
             chat.stage("queued",c)
             self.assertIn("필요해요",chat.box.get("1.0","end"))
+            chat.stage("progress",(3,"도움이 필요합니다"))
+            self.assertIn("도움이 필요합니다",chat.box.get("1.0","end"))
             chat.append(c,"도와주세요.")
             self.assertNotIn("필요해요",chat.box.get("1.0","end"))
             shown=chat.box.get("1.0","end")

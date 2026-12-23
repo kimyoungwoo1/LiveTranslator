@@ -497,6 +497,10 @@ class Conversation:
             if self.draft_ko:
                 self.last_draft = (self.partial, value)
 
+        elif kind == "progress":
+            key, ko = value
+            if key in self.queued:
+                self.queued[key].draft_ko = ko
         elif kind == "queued":
             if self.last_draft:
                 prefix, ko = self.last_draft
@@ -2743,6 +2747,8 @@ class App:
                     if phase == "partial" and self.conversation.draft_ko:
                         self._show_translation_preview("")
                     self.conversation.stage(phase,value)
+                    if phase == "progress" and value[0] in self.conversation.queued:
+                        self.overlay_text.config(text="[임시] "+value[1])
                     if value and phase in ("partial","queued"):
                         self.overlay_text.config(text="[인식 중] "+str(value))
                 elif kind == "refined":

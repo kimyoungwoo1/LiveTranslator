@@ -317,3 +317,13 @@ class LiveRegression(unittest.TestCase):
         buf=sp.TimedSentenceBuffer(5)
         self.assertEqual(len(buf.add_words([(0,.2,"This",.9),(.2,.4,"is",.9),(.4,.5,"a",.9),
             (.5,.8,"little",.9),(2,2.6,"difficult.",.9)],final=True)),1)
+
+    def test_incremental_clause(self):
+        backend=Mock()
+        backend._translate_unit.side_effect=["현재 자금 사정이 어렵습니다.","60일로 연장해 주세요."]
+        review=Mock()
+        text="I know there are usually 30 days but we're having some cash flow problems you'd really be helping us out if you could extend it to 60 days."
+        backend.user_terms={}
+        result=sp.HyMT2Backend.translate_final(backend,text,"en",can_review=review)
+        review.progress.assert_called_once_with("현재 자금 사정이 어렵습니다.")
+        self.assertIn("60일",result)

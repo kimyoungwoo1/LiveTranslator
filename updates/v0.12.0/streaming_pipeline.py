@@ -2419,12 +2419,15 @@ class HyMT2Backend:
         history = previous_source
         pieces = []
         # Preserve full sentences in a grouped final turn but isolate long independent clauses.
-        for unit in meaning_units(text):
+        units = list(meaning_units(text))
+        for unit in units:
             value = self._translate_unit(unit, source_lang, domain, can_review,
                                          previous_source=history, final_pass=final_pass)
             if value.startswith("⚠"):
                 return value if unit==text else fallback_caption(text, "문장 검토")
             pieces.append(business_polish(unit,value,history,getattr(self,"user_terms",{})))
+            if len(pieces) < len(units) and callable(getattr(can_review, "progress", None)):
+                can_review.progress(" ".join(pieces))
             history = context_tail(history,unit)
         return " ".join(pieces)
 
@@ -2442,6 +2445,9 @@ class HyMT2Backend:
                     pass
             return result
         terms = getattr(self, "user_terms", {})
+        suffix = re.fullmatch(r"\.(org|com|net|edu|gov) forward slash ([a-z ]+)[.!]?", text.strip(), re.I)
+        if suffix and re.search(r"(?:www|https?)[.: ]", previous_source, re.I):
+            return "주소 뒷부분은 ." + suffix[1].lower() + "/" + suffix[2].replace(" ", "").lower() + "입니다."
         url = re.fullmatch(r"forward slash ([a-z ]+)[.!]?", text.strip(), re.I)
         if url and re.search(r"(?:www|https?)[.: ]", previous_source, re.I):
             return "/" + url[1].replace(" ", "").lower()
@@ -3871,6 +3877,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                 and time.monotonic() - captured_at < 2 * interval_seconds
                                 and time.monotonic() - started < 2)
                     review.urgent = urgent
+                    if emit_stage and hasattr(text, "caption_id"):
+                        review.progress = lambda ko: emit_stage("progress", (text.caption_id, ko))
                     local = histories.get(who, "") if who != "?" else ""
                     history = history_for_turn(previous_source,local)
                     mt_source = text

@@ -5,11 +5,11 @@
   "files": {
     "app_core.py": {
       "path": "updates/v0.12.0/app_core.py",
-      "git_sha1": "87046b37b930065333f671afb9f8a23c88ce0d0e"
+      "git_sha1": "d52cf6d3ff7df24253366a11f00857b342baf358"
     },
     "streaming_pipeline.py": {
       "path": "updates/v0.12.0/streaming_pipeline.py",
-      "git_sha1": "79d55b06750f93d618fae2f5ba3bf3b1eb30dbdb"
+      "git_sha1": "c2785b1947825364b59f65a2e5b5abf1447e6a08"
     }
   }
 }
