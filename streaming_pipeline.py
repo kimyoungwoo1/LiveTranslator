@@ -1993,10 +1993,15 @@ def name_renderings(source, terms):
 def meeting_prompt(text, mode, terms):
     names = name_renderings(text, terms)
     keep = " ".join(f"{key} → {value}." for key, value in names.items())
-    return (MODES.get(mode, MODES["비즈니스"]) + " Keep numbers in source order, dates in original format, "
-            "and retain negation. Respect Korean particles. Omit redundant pronouns only when unambiguous. "
-            "Use the following names exactly: " + keep + "\n" if names else
-            MODES.get(mode, MODES["비즈니스"]) + " Preserve numbers, units, dates, negation and IP addresses.\n") + term_hints(text, terms)
+    style = MODES.get(mode, MODES["비즈니스"])
+    constraints = (" Keep numbers in source order, dates in original format, units, IP addresses and negation. "
+                   "Inflect terms naturally. Omit redundant pronouns only when unambiguous. ")
+    if keep:
+        constraints += "Use these names exactly: " + keep
+    hints = term_hints(text, terms)
+    if hints:
+        constraints += " User terminology takes precedence over generic examples. "
+    return style + constraints + "\n" + hints
 
 
 def polish_korean(source, result):
@@ -2004,7 +2009,7 @@ def polish_korean(source, result):
     result = re.sub(r"자금 사정이 어려움(이|을|은)", lambda m: "자금 문제" +
                     {"이": "가", "을": "를", "은": "는"}[m[1]], result)
     result = re.sub(r"([가-힣]+)죠,? 맞나요\?", r"\1죠?", result)
-    result = re.sub(r"(^|[.!?]\s+)당신(?:은|이)\s+(?=[^.!?]+[?])", r"\1", result)
+    result = re.sub(r"(^|[.!?]\s+)당신은\s+(?=[^.!?]+[?])", r"\1", result)
     if re.search(r"\bit works both ways\b", source, re.I):
         result = result.replace("이는 상호적인 관계입니다", "서로에게 도움이 되는 일이죠")
     if re.search(r"\bexten\w*\b", source, re.I) and re.search(r"payment terms?", source, re.I):
@@ -2042,29 +2047,36 @@ def quality_check(source, result, terms=None):
     rendered, target_units = facts(result)
     if numbers != rendered:
         issues["숫자·주소·날짜"] = 45
-    if units and units != target_units:
+    if units != target_units:
         issues["단위"] = 35
     for name, expected in name_renderings(source, terms or {}).items():
         if expected not in result and name not in result:
             issues["이름·식별자"] = 40
     negative = re.search(r"\b(?:not|never|cannot|without)\b|n['’]t\b", source, re.I)
-    if negative and not re.search(r"않|못|없|아니|아닙|불가|안\s|금지|마세요|말아", result):
+    target_negative = re.search(r"않|못|없|아니|아닙|불가|(?:^|\s)안\s|금지|마세요|말아|말고|말라", result)
+    positive_action = re.search(r"^(?:please )?(?:enable|allow|activate|install|open|connect|use|send)\b", source, re.I)
+    if (negative and not target_negative) or (positive_action and not negative and
+            re.search(r"지 (?:마세요|마십시오|않|말아)|(?:^|\s)안 (?:해|합)", result)):
+        issues["부정 표현"] = 35
+    if not negative and ((re.search(r"^(?:please )?(?:enable|activate)\b", source, re.I) and "비활성" in result)
+                         or (re.search(r"^(?:please )?allow\b", source, re.I) and "차단" in result)):
         issues["부정 표현"] = 35
     if re.search(r"\busually\b", source, re.I) and re.search("지나가는데도|경과했", result):
         issues["통상 조건"] = 25
     if source.rstrip().endswith("?") and not result.rstrip().endswith("?"):
         issues["질문"] = 12
-    if polish_korean(source, result) != result.strip() or _review_flags(source, result)[2]:
+    flags = _review_flags(source, result)
+    if polish_korean(source, result) != result.strip() or flags[2]:
         issues["문체·문법"] = 15
-    if not result.strip() or _review_flags(source, result)[3]:
+    if not result.strip() or flags[3]:
         issues["번역 누락"] = 60
     return {"score": max(0, 100 - sum(issues.values())), "issues": list(issues)}
 
 
 def checked_translation(source, result, terms):
     check = quality_check(source, result, terms)
-    if set(check["issues"]) & {"숫자·주소·날짜", "단위", "이름·식별자", "부정 표현", "번역 누락"}:
-        return "⚠ 원문 확인 · " + source
+    if set(check["issues"]) & {"숫자·주소·날짜", "단위", "이름·식별자", "부정 표현", "번역 누락", "통상 조건"}:
+        return "⚠ 원문 확인 (" + ", ".join(check["issues"]) + ") · " + source
     return result
 
 
@@ -2218,7 +2230,15 @@ class HyMT2Backend:
 
     def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source=""):
         if source_lang != "en":
-            return self.translate(text, source_lang, domain=domain)
+            result = self.translate(text, source_lang, domain=domain)
+            if (self.model_version == "Hy-MT3" and len(text) <= 180
+                    and any(_review_flags(text, result)) and can_review()):
+                try:
+                    candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain)
+                    return _prefer_review(text, result, candidate)
+                except Exception:
+                    pass
+            return result
         terms = getattr(self, "user_terms", {})
         reply = polite_reply(text, previous_source)
         if reply and not term_hints(text, terms):

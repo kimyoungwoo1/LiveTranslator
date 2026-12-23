@@ -131,3 +131,18 @@ class Dialogue(unittest.TestCase):
         self.assertEqual(history.splitlines(), list("34567"))
         self.assertEqual(len({sp.meeting_prompt("Test", mode, {}) for mode in sp.MODES}), 3)
         self.assertNotIn("자금 사정이 어려움", sp._build_hym3_prompt("cash flow problems", "en"))
+
+    def test_polarity_and_extra_unit(self):
+        for source, result in [("Enable ZPA.", "ZPA를 비활성화하세요."),
+                               ("Allow traffic.", "트래픽을 차단하세요."),
+                               ("Open the app.", "앱을 열지 마세요."),
+                               ("Port 443", "443일")]:
+            self.assertTrue(sp.checked_translation(source, result, {}).startswith("⚠"))
+
+    def test_review_context_and_trust(self):
+        b = sp.HyMT2Backend.__new__(sp.HyMT2Backend)
+        b.model_version = "Hy-MT3"
+        b.translate = Mock(side_effect=["일반적으로 30일이 지나가는데도", "통상 30일입니다."])
+        self.assertEqual(b.translate_final("Usually it is 30 days.", "en", can_review=lambda: True,
+                                           previous_source="Terms"), "통상 30일입니다.")
+        self.assertEqual(b.translate.call_args.kwargs["previous_source"], "Terms")

@@ -1477,17 +1477,12 @@ class App:
                 backend.mode = self.settings.get("meeting_mode", "비즈니스")
                 try:
                     backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
-                    if version == "Hy-MT3" or len(versions) == 1:
-                        for result in backend.compare_translation_profiles([(source, lang)]):
-                            label = {"legacy": "기존", "previous": "v0.6.74", "basic": "기본", "style": "개선"}.get(result["profile"], result["profile"])
-                            if result.get("quality"):
-                                check = result["quality"]
-                                label += f" · 규칙 점수 {check['score']}/100 " + ", ".join(check["issues"])
-                            lines.append(f'{version} {label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
-                    else:
-                        started = time.monotonic()
-                        translation = backend.translate(source, lang)
-                        lines.append(f"{version} ({time.monotonic() - started:.2f}초)\n{translation}")
+                    for result in backend.compare_translation_profiles([(source, lang)]):
+                        label = {"legacy": "기존", "previous": "v0.6.74", "basic": "기본", "style": "개선"}.get(result["profile"], result["profile"])
+                        if result.get("quality"):
+                            check = result["quality"]
+                            label += f" · 규칙 점수 {check['score']}/100 " + ", ".join(check["issues"])
+                        lines.append(f'{version} {label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
                 except Exception as exc:
                     lines.append(f"{version} 비교 실패: {exc}")
                 finally:
@@ -1598,7 +1593,7 @@ class App:
                                 previous_source="\n".join(inputs[max(0, i-6):i-1])[-480:])
                             check = quality_check(text, translation, backend.user_terms)
                             if translation.startswith("⚠"):
-                                check = {"score": 0, "issues": ["원문 확인"]}
+                                check = {"score": 0, "issues": [translation.partition(" · ")[0]]}
                             rows.append({"source": text, "korean": translation, "quality": check,
                                          "seconds": round(time.monotonic()-started, 3)})
                         report["translation"].append({"model": version, "rows": rows,
