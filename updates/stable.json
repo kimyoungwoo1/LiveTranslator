@@ -1,15 +1,15 @@
 {
-  "version": "0.7.1",
+  "version": "0.8.0",
   "min_bootstrap": "0.6.0",
-  "notes": "영어 품질 우선 모드의 중복 인식과 대화 경계 처리 개선, Hy-MT 사용자 용어 사전 추가, Hy-MT3 업무 존댓말·관용 표현·문맥 검토 개선 및 짧은 응답 처리 단축.",
+  "notes": "Hy-MT 영어 번역 모드 3종(비즈니스·기술 회의·일반 대화), 이름·숫자·단위·부정 표현 검사와 선택적 재번역, 원문 확인 안내, 대화 경계 및 한국어 문체 보정, 모델별 품질 비교 개선.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.7.1/app_core.py",
-      "git_sha1": "64bec3967e48405fc326042f8349f4958bce9ae3"
+      "path": "updates/v0.8.0/app_core.py",
+      "git_sha1": "f98873a8ae578d4390af963044ab8e3a8bf5b55b"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.7.1/streaming_pipeline.py",
-      "git_sha1": "bdec405074c2dad68d6b5e069ca2d8994abe2f65"
+      "path": "updates/v0.8.0/streaming_pipeline.py",
+      "git_sha1": "29d2420539356c397aebaf2daa5640e696056efb"
     }
   }
 }
