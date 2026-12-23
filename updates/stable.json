@@ -1,15 +1,15 @@
 {
-  "version": "0.10.1",
+  "version": "0.11.0",
   "min_bootstrap": "0.6.0",
-  "notes": "한국어 원문 유지 옵션 추가 (기본 켜짐). 영어·일본어 통화에서 한국어로 인식한 발화는 번역을 건너뛰고 화자별 대화와 TXT에 한 번만 표시합니다.",
+  "notes": "인식 중·번역 중 자막을 먼저 표시하고 확정 결과로 교체합니다. Hy-MT 종료 후 화자별 최종 번역, 발화 문맥·이름·비즈니스 표현 및 긴 문장 처리 개선.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.10.1/app_core.py",
-      "git_sha1": "2a6e5b1befdbf11fda9a6288b70955e58523dbaa"
+      "path": "updates/v0.11.0/app_core.py",
+      "git_sha1": "944381279c9137518fc67713a0ca5cb1fe6275fd"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.10.1/streaming_pipeline.py",
-      "git_sha1": "c2de20e5897ab1c2a136ff790284f1651f3a4056"
+      "path": "updates/v0.11.0/streaming_pipeline.py",
+      "git_sha1": "249aa2d35f7de678dd4382d3c1a53be83b2bb527"
     }
   }
 }

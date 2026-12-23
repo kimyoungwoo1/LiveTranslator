@@ -287,6 +287,7 @@ class Conversation:
         self.query.trace_add("write", self.refresh)
 
     def reset(self):
+        self.queued, self.partial, self.languages = {}, "", {}
         self.conf, self.fixed, self.alias = [], set(), {}
         self.rows, self.names, self.auto, self.seen = [], {}, set(), []
         self.choices.configure(values=["전체"])
@@ -477,7 +478,48 @@ class Conversation:
         return (selected == "전체" or selected.endswith(key)) and (
             not needle or needle in (self.label(key)+" "+source+" "+target).casefold())
 
+    def clear_drafts(self):
+        self.queued = {}
+        self.partial = ""
+        self.render_drafts()
+
+    def stage(self, kind, value):
+        if kind == "partial":
+            self.partial = value
+        elif kind == "queued":
+            self.queued[value.caption_id] = value
+        elif kind == "dropped":
+            self.queued.pop(value.caption_id, None)
+        self.render_drafts()
+
+    def remove_drafts(self):
+        start = self.box.tag_ranges("pending_caption")
+        if start:
+            self.box.configure(state="normal")
+            self.box.delete(start[0], "end-1c")
+            self.box.configure(state="disabled")
+
+    def render_drafts(self):
+        follow = self.box.yview()[1] >= .98
+        self.remove_drafts()
+        self.box.configure(state="normal")
+        for turn in self.queued.values():
+            key = self.alias.get(turn.speaker, turn.speaker)
+            if not self.matches((key,None,None,turn,"","")):
+                continue
+            self.box.insert("end", "●  "+self.label(key)+"    "+self.stamp(turn.start)+"   · 번역 중\n",
+                            ("pending_caption",key))
+            self.box.insert("end", str(turn)+"\n", ("pending_caption","source"))
+        if self.partial and self.matches(("?",None,None,self.partial,"","")):
+            self.box.insert("end", "인식 중  "+self.partial+"\n", ("pending_caption","source"))
+        self.box.configure(state="disabled")
+        if follow:
+            self.box.see("end")
+
     def append(self, source, translation):
+        self.queued.pop(getattr(source,"caption_id",None),None)
+        self.remove_drafts()
+        self.languages[len(self.rows)] = getattr(source,"source_lang","ko" if source==translation else "en")
         key = getattr(source, "speaker", "?")
         key = self.alias.get(key,key)
         start = getattr(source, "start", None)
@@ -515,6 +557,7 @@ class Conversation:
         else:
             self.previous = None
         self.count.configure(text=f"{self.visible} / {len(self.rows)} 발화")
+        self.render_drafts()
         self.pending.configure(text="더블클릭 · 화자/문장 수정 및 재번역")
         return self.label(key) + "  " + self.stamp(start), ("⚠ " if warning else "") + target
 
@@ -559,6 +602,7 @@ class Conversation:
         self.box.configure(state="disabled")
         self.box.see("end")
         self.count.configure(text=f"{self.visible} / {len(self.rows)} 발화")
+        self.render_drafts()
 
 
 class App:
@@ -585,6 +629,9 @@ class App:
         self.settings = self.load_settings()
         self.mode = tk.StringVar(value="output" if (self.settings.get("audio_device") or {}).get("loopback", True) else "input")
         self.device = tk.StringVar()
+        self.refine = tk.BooleanVar(value=self.settings.get("refine",True))
+        self.final_cancel = threading.Event()
+        self.final_status, self.final_lines = "Hy-MT 회의 종료 후 화자별로 정리됩니다.", []
         self.keep_korean = tk.BooleanVar(value=self.settings.get("keep_korean", True))
         self.language = tk.StringVar(value=self.settings.get("language", "en"))
         # v0.6.37 migrates manual ASR selection to automatic, with an optional override.
@@ -634,6 +681,7 @@ class App:
             **{k:v for k,v in self.settings.items() if k in ("speaker_limit","speaker_ai","speaker_sides")},
             "meeting_mode": self.meeting_mode.get() if hasattr(self, "meeting_mode") else self.settings.get("meeting_mode", "비즈니스"),
             "user_terms": self.settings.get("user_terms", {}),
+            "refine": self.refine.get() if hasattr(self,"refine") else True,
             "keep_korean": self.keep_korean.get() if hasattr(self,"keep_korean") else True,
             "language": self.language.get(), "model": self._recognition_options()[0],
             "asr_mode": self.model.get(),
@@ -908,6 +956,7 @@ class App:
         modes.bind("<<ComboboxSelected>>", self.set_meeting_mode)
         ttk.Button(meeting_row, text="사용자 용어 사전", command=self.edit_terms,
                    style="LT.TButton").pack(side="left", pady=4)
+        ttk.Checkbutton(meeting_row,text="종료 후 재번역",variable=self.refine,command=self.persist).pack(side="left",padx=6)
         self.engine_hint_label = ttk.Label(
             engine_card,
             text="Hy-MT2 / Hy-MT3 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
@@ -968,6 +1017,7 @@ class App:
                    style="LTDanger.TButton").pack(side="right")
         ttk.Button(footer, text="업데이트 확인", command=self.check_update,
                    style="LT.TButton").pack(side="right", padx=(0, 7))
+        ttk.Button(footer,text="최종 번역",command=self.show_final,style="LT.TButton").pack(side="right",padx=4)
         ttk.Button(footer, text="기록 폴더 열기",
                    command=self.open_transcripts_folder,
                    style="LT.TButton").pack(side="right", padx=(0, 7))
@@ -1396,6 +1446,93 @@ class App:
         finally:
             backend.stop()
 
+    def show_final(self):
+        if getattr(self,"final_window",None) is not None and self.final_window.winfo_exists():
+            self.final_window.lift()
+            return
+        win = self.final_window = tk.Toplevel(self.root)
+        win.title("화자별 최종 번역")
+        win.geometry("760x560")
+        self.final_state = tk.StringVar(value=self.final_status)
+        ttk.Label(win,textvariable=self.final_state,wraplength=700,padding=10).pack(fill="x")
+        ttk.Button(win,text="재번역 중지",command=self.final_cancel.set).pack(side="bottom",pady=6)
+        self.final_view = tk.Text(win,wrap="word",font=("Malgun Gothic",12),padx=18,pady=14)
+        bar = ttk.Scrollbar(win,orient="vertical",command=self.final_view.yview)
+        bar.pack(side="right",fill="y")
+        self.final_view.configure(yscrollcommand=bar.set)
+        self.final_view.pack(fill="both",expand=True)
+        self.final_view.insert("end","".join(self.final_lines))
+        self.final_view.configure(state="disabled")
+
+    def final_update(self, status, line=""):
+        self.final_status = status
+        if line:
+            self.final_lines.append(line)
+        if getattr(self,"final_window",None) is not None and self.final_window.winfo_exists():
+            self.final_state.set(status)
+            if line:
+                self.final_view.configure(state="normal")
+                self.final_view.insert("end",line)
+                self.final_view.configure(state="disabled")
+                self.final_view.see("end")
+
+    def start_refinement(self):
+        if not (getattr(self,"session_refine",False) and self.session_engine=="hymt"
+                and self.conversation.rows):
+            return False
+        chat = self.conversation
+        rows, fixed = list(chat.rows), set(chat.fixed)
+        labels = {k: chat.label(k) for k in chat.palette}
+        langs = dict(chat.languages)
+        saved = set(self._saved_rows)
+        # Never persist a grouped paragraph containing unsaved speech.
+        for i in range(1,len(rows)):
+            if (i in saved) != (i-1 in saved):
+                fixed.update((i-1,i))
+        settings = dict(self.settings)
+        version = self.session_hym_version
+        path = self.session_record_path
+        self.summary_running = True
+        self.final_cancel = threading.Event()
+        cancel = self.final_cancel
+        self.final_update("화자별 최종 번역 준비 중")
+        def work():
+            backend = None
+            output = []
+            def publish(n,total,group,target,warning):
+                stamp = Conversation.stamp(group["start"])
+                text = f'{stamp}  {labels[group["key"]]}\n'
+                if warning:
+                    text += "⚠ "+warning.removeprefix("⚠").strip()+"\n"
+                text += target+"\n\n"
+                if set(group["indices"]) <= saved:
+                    output.append(text)
+                self.events.put(("refined",(f"최종 번역 {n}/{total}",text)))
+            try:
+                from streaming_pipeline import HyMT2Backend, finalize_dialogue
+                backend = HyMT2Backend(*hym_config(settings,version),model_version=version)
+                backend.mode = settings.get("meeting_mode","비즈니스")
+                backend.user_terms = dict(settings.get("user_terms",{}))
+                backend.start(cancel,lambda _:None)
+                finalize_dialogue(rows,fixed,langs,backend,cancel,publish)
+                status = "최종 번역 중지 · 실시간 기록 유지" if cancel.is_set() else "최종 번역 완료"
+                if path and output and not cancel.is_set():
+                    dest = path.with_name(path.stem+"_최종번역.txt")
+                    with dest.open("x",encoding="utf-8-sig") as handle:
+                        handle.writelines(output)
+                    status += " · "+dest.name
+            except Exception as exc:
+                status = "최종 번역 중지" if cancel.is_set() else "최종 번역 실패 · "+str(exc)[:120]
+            finally:
+                if backend:
+                    try:
+                        backend.stop()
+                    except Exception:
+                        pass
+                self.events.put(("refine_done",status))
+        threading.Thread(target=work,name="LiveTranslatorFinal",daemon=True).start()
+        return True
+
     def _start_ai_summary(self):
         if self.summary_running or not self.session_summary_path:
             return
@@ -1447,7 +1584,7 @@ class App:
         try:
             while True:
                 event = self.events.get_nowait()
-                if event[0] not in ("original", "result", "preview"):
+                if event[0] not in ("original", "result", "preview", "stage"):
                     retained.append(event)
         except queue.Empty:
             pass
@@ -2255,6 +2392,13 @@ class App:
         self.session_engine = engine
         self.session_hym_version = version
         self.session_language = self.language.get()
+        self.session_refine = self.refine.get() if hasattr(self,"refine") else False
+        if hasattr(self,"final_lines"):
+            self.final_lines.clear()
+            if getattr(self,"final_window",None) is not None and self.final_window.winfo_exists():
+                self.final_window.destroy()
+            self.final_status = ("녹음 종료 후 재번역합니다." if engine=="hymt" and self.session_refine
+                                 else "Hy-MT 엔진과 종료 후 재번역을 선택하세요.")
         self.session_keep_korean = self.keep_korean.get() if hasattr(self,"keep_korean") else True
         self.stop_signal = threading.Event()
         self.running = True
@@ -2373,6 +2517,7 @@ class App:
                 ),
                 emit_error=lambda message: self.events.put(("error", message)),
                 emit_audio_level=lambda rms, peak: self.events.put(("audio_level", (rms, peak))),
+                emit_stage=lambda kind,value:self.events.put(("stage",(kind,value))),
                 emit_original=lambda original: self.events.put(("original", original)),
                 emit_result=lambda original, translated: self.events.put(("result", (original, translated))),
                 emit_preview=(lambda translated: self.events.put(("preview", translated)))
@@ -2570,6 +2715,19 @@ class App:
                             field.delete("1.0","end")
                             field.insert("1.0",target if bad else result)
                             msg.set(warning if bad else "재번역 완료 · 저장을 눌러 적용하세요.")
+                elif kind == "stage":
+                    phase,value = data
+                    self.conversation.stage(phase,value)
+                    if value and phase in ("partial","queued"):
+                        self.overlay_text.config(text="[인식 중] "+str(value))
+                elif kind == "refined":
+                    self.final_update(*data)
+                    self.status.set(data[0]+" · 최종 번역에서 확인")
+                elif kind == "refine_done":
+                    self.final_update(data)
+                    self.status.set(data)
+                    self.summary_running = False
+                    self._start_ai_summary()
                 elif kind == "original":
                     self.last_original_at = time.monotonic()
                     self.original.insert("end", data + "\n")
@@ -2600,6 +2758,8 @@ class App:
                     self.summary_running = False
                     self.status.set(f"AI 요약 TXT 생성 실패 · {data[:140]}")
                 elif kind == "ended":
+                    if hasattr(self,"conversation"):
+                        self.conversation.clear_drafts()
                     self._show_translation_preview("")
                     if data and self.session_record_path is not None:
                         try:
@@ -2609,7 +2769,8 @@ class App:
                             self.status.set(f"오류: 처리 진단 저장 실패 · {exc}")
                     self._model_loading_started = None
                     self._model_loading_name = None
-                    self._start_ai_summary()
+                    if not self.start_refinement():
+                        self._start_ai_summary()
                     self.running = False
                     self.set_live_indicator("idle")
                     self.capture_started_at = None
@@ -2650,8 +2811,8 @@ class App:
             messagebox.showinfo("번역 비교", "비교 작업을 마친 뒤 종료해 주세요.")
             return
         if self.summary_running and not messagebox.askyesno(
-            "AI 요약 생성 중",
-            "AI 요약을 작성 중입니다. 지금 종료하면 요약 TXT가 미완성일 수 있습니다. 종료할까요?",
+            "최종 번역 또는 요약 생성 중",
+            "최종 번역 또는 AI 요약을 작성 중입니다. 지금 종료하면 요약 TXT가 미완성일 수 있습니다. 종료할까요?",
         ):
             return
         if self._hym_install_busy and not messagebox.askyesno(
@@ -2665,6 +2826,8 @@ class App:
             return
         if self.running:
             self.stop_signal.set()
+        if hasattr(self,"final_cancel"):
+            self.final_cancel.set()
         self._hym_install_cancel.set()
         try:
             self.persist()
