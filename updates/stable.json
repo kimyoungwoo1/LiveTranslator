@@ -1,15 +1,15 @@
 {
-  "version": "0.10.0",
+  "version": "0.10.1",
   "min_bootstrap": "0.6.0",
-  "notes": "화자 관리에서 WeSpeaker 모델 별도 설치 및 예상 화자 수 선택. 자동 병합·재분류, 좌우 배치, 발화 더블클릭 수정 및 로컬 재번역, TXT 변경 반영. 환각 및 부정문 오류 검사 강화.",
+  "notes": "한국어 원문 유지 옵션 추가 (기본 켜짐). 영어·일본어 통화에서 한국어로 인식한 발화는 번역을 건너뛰고 화자별 대화와 TXT에 한 번만 표시합니다.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.10.0/app_core.py",
-      "git_sha1": "081cb8e15edb3338f9e80e000ec12b50d87f200a"
+      "path": "updates/v0.10.1/app_core.py",
+      "git_sha1": "2a6e5b1befdbf11fda9a6288b70955e58523dbaa"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.10.0/streaming_pipeline.py",
-      "git_sha1": "fd07f1edb74a5804dccebbcff8ff558f51ed609b"
+      "path": "updates/v0.10.1/streaming_pipeline.py",
+      "git_sha1": "37cf197f69ccd4c27f644e2c70dd2f92ece1fa78"
     }
   }
 }

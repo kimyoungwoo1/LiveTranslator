@@ -218,3 +218,52 @@ class QualityTen(unittest.TestCase):
         b=sp.TimedSentenceBuffer(5)
         self.assertEqual(len(b.add_words([(0,.3,"little...",.8),(.35,.9,"difficult.",.9)],final=True)),1)
         self.assertEqual(b.add_words([(0,.3,"Yes.",.6),(.32,.5,"Yes,",.9),(.6,.9,"fine.",.9)],final=True),[("Yes, fine.","en")])
+
+class KoreanPassthrough(unittest.TestCase):
+    def test_code_switch(self):
+        turn = sp.SpeechTurn("Can you check? ZPA 연결 확인해 주세요. Thanks.", "B", 1, 3, "높음")
+        parts = list(sp.caption_parts(turn,"en",True))
+        self.assertEqual(parts, [("Can you check?","en"),("ZPA 연결 확인해 주세요.","ko"),("Thanks.","en")])
+        self.assertTrue(all(x.speaker=="B" and x.confidence=="높음" for x,_ in parts))
+        self.assertEqual(list(sp.caption_parts(turn, "en",False)), [(turn,"en")])
+
+    def test_korean_word_spacing(self):
+        self.assertEqual(sp._timed_text([(0,.3," ZPA",1),(.3,.5,"가",1),(.5,.7," 연결",1),
+                                        (.7,1,"됩니다.",1)]), "ZPA가 연결됩니다.")
+
+    def test_live_queue(self):
+        from types import SimpleNamespace as Obj
+        import threading
+        for timed in (True,False):
+            with self.subTest(timed=timed):
+                stop=threading.Event()
+                languages=[]
+                turns=iter(["Please check.", "ZPA가 연결됩니다.", "Thanks."])
+                class Decoder:
+                    def transcribe(self, audio, language, word_timestamps=False, **kw):
+                        languages.append(language)
+                        txt=next(turns)
+                        word=Obj(word=txt, start=.05, end=.7, probability=.95)
+                        return [Obj(text=txt,words=[word])],Obj(language="ko" if "연결" in txt else "en")
+                stream=Mock()
+                signals=iter([np.ones(12800,dtype='float32')*.05,np.zeros(8000,dtype='float32')]*3)
+                def read(*args,**kw):
+                    sig=next(signals)
+                    if stream.read.call_count==6:
+                        stop.set()
+                    return sig
+                stream.read.side_effect=read
+                final=Mock(return_value="번역")
+                basic=Mock(return_value="번역")
+                events=[]
+                errors=[]
+                with patch.object(sp,"pyaudio",Mock()),patch.object(sp,"resolve_capture_device",return_value={"name":"test"}), \
+                     patch.object(sp,"open_capture_stream",return_value=(stream,16000,1,1600,0)), \
+                     patch.object(sp,"audio_to_mono",side_effect=lambda x,*a:x):
+                    sp.run_stream(None,5,"en",Decoder(),basic,lambda _:None,lambda _:None,
+                                  lambda x,y:events.append((x,y)),stop,quality_mode=timed,quality_priority=timed,
+                                  korean_passthrough=True,translate_final=final if timed else None,emit_error=errors.append)
+                self.assertEqual(errors,[])
+                self.assertEqual(languages,[None,None,None])
+                self.assertEqual(events,[("Please check.","번역"),("ZPA가 연결됩니다.","ZPA가 연결됩니다."),("Thanks.","번역")])
+                self.assertEqual([call.args[0] for call in (final if timed else basic).call_args_list],["Please check.","Thanks."])
