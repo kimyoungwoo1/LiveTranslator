@@ -236,6 +236,151 @@ def find_strongest_audio(results, min_rms=0.001):
     return max(valid, key=lambda item: item["rms"], default=None)
 
 
+class Conversation:
+    """One local session. Speaker letters are stable even when names change."""
+    palette = dict(zip("ABCDEFGH?", ("#82bcff", "#5ce1b5", "#ffc47d", "#d5a6ff",
+                                      "#ff97b2", "#72dff3", "#d4e879", "#f3ad97", "#c0c9d8")))
+
+    def __init__(self, parent, colors):
+        row = ttk.Frame(parent, style="LTCard.TFrame", padding=(8, 5))
+        row.pack(fill="x")
+        self.filter = tk.StringVar(value="전체")
+        self.query = tk.StringVar()
+        self.choices = ttk.Combobox(row, state="readonly", width=12, textvariable=self.filter)
+        self.choices.pack(side="left")
+        ttk.Button(row, text="이름 변경", command=self.rename, style="LT.TButton").pack(side="left", padx=6)
+        ttk.Label(row, text="검색", style="LTCardMuted.TLabel").pack(side="left")
+        ttk.Entry(row, textvariable=self.query, width=19).pack(side="left", padx=6)
+        ttk.Button(row, text="전체 보기", command=self.show_all, style="LT.TButton").pack(side="left")
+        self.count = ttk.Label(row, style="LTCardMuted.TLabel")
+        self.count.pack(side="right")
+        self.pending = ttk.Label(parent, text="화자는 음성으로 추정합니다 · 영어 품질 우선 권장",
+                                 style="LTCardMuted.TLabel", padding=(10, 4))
+        self.pending.pack(side="bottom", fill="x")
+        self.box = tk.Text(parent, wrap="word", height=7, bg=colors["card"], fg=colors["text"],
+                           font=("Malgun Gothic", 12), padx=16, pady=8, bd=0, highlightthickness=0,
+                           state="disabled", selectbackground="#315c9c")
+        scroll = ttk.Scrollbar(parent, orient="vertical", command=self.box.yview)
+        scroll.pack(side="right", fill="y")
+        self.box.configure(yscrollcommand=scroll.set)
+        self.box.pack(fill="both", expand=True)
+        for key, color in self.palette.items():
+            self.box.tag_configure(key, foreground=color, font=("Malgun Gothic", 10, "bold"),
+                                   spacing1=9, spacing3=3)
+        self.box.tag_configure("source", foreground="#b6c6dc", font=("Malgun Gothic", 10), spacing1=3)
+        self.box.tag_configure("target", spacing3=6)
+        self.box.tag_configure("warning", foreground="#ffc779", font=("Malgun Gothic", 10))
+        self.reset()
+        self.filter.trace_add("write", self.refresh)
+        self.query.trace_add("write", self.refresh)
+
+    def reset(self):
+        self.rows, self.names, self.auto, self.seen = [], {}, set(), []
+        self.choices.configure(values=["전체"])
+        self.show_all()
+        self.refresh()
+
+    def show_all(self):
+        self.query.set("")
+        self.filter.set("전체")
+
+    def label(self, key):
+        base = "화자 " + key if key != "?" else "미확인"
+        suffix = self.names.get(key, "")
+        return base + (" · " + suffix + (" (추정)" if key in self.auto else "") if suffix else "")
+
+    def rename(self):
+        ids = [key for key in self.seen if key != "?"]
+        if not ids:
+            messagebox.showinfo("화자 이름", "화자가 감지되면 이름을 지정할 수 있습니다.")
+            return
+        key = self.filter.get()[-1]
+        if key not in ids:
+            key = simpledialog.askstring("화자 선택", "변경할 화자 문자 · " + ", ".join(ids),
+                                         initialvalue=ids[-1], parent=self.box)
+            if not key or key.strip().upper() not in ids:
+                return
+            key = key.strip().upper()
+        name = simpledialog.askstring("화자 " + key, "표시 이름 (빈칸은 기본 이름)",
+                                      initialvalue=self.names.get(key, ""), parent=self.box)
+        if name is not None:
+            self.names[key] = " ".join(name.split())[:32]
+            self.auto.discard(key)
+            self.refresh()
+
+    def matches(self, row):
+        key, _, _, source, target, _ = row
+        selected = self.filter.get()
+        needle = self.query.get().strip().casefold()
+        return (selected == "전체" or selected.endswith(key)) and (
+            not needle or needle in (self.label(key)+" "+source+" "+target).casefold())
+
+    def append(self, source, translation):
+        key = getattr(source, "speaker", "?")
+        start = getattr(source, "start", None)
+        end = getattr(source, "end", start)
+        if key not in self.seen:
+            self.seen.append(key)
+            self.choices.configure(values=["전체"] + ["화자 "+k if k != "?" else "미확인 ?" for k in sorted(self.seen)])
+        intro = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", source)
+        if key != "?" and key not in self.names and intro:
+            self.names[key] = intro[1] or intro[2]
+            self.auto.add(key)
+            self.refresh()
+        warning, sep, target = translation.partition(" · ")
+        if not (sep and warning.startswith("⚠")):
+            warning, target = "", translation
+        row = (key, start, end, str(source), target, warning)
+        self.rows.append(row)
+        if self.matches(row):
+            at_bottom = self.box.yview()[1] >= .98
+            self.box.configure(state="normal")
+            self.draw(row)
+            self.box.configure(state="disabled")
+            if at_bottom:
+                self.box.see("end")
+        else:
+            self.previous = None
+        self.count.configure(text=f"{self.visible} / {len(self.rows)} 발화")
+        self.pending.configure(text="")
+        return self.label(key) + "  " + self.stamp(start), ("⚠ " if warning else "") + target
+
+    @staticmethod
+    def stamp(start):
+        if start is None:
+            return ""
+        minutes, seconds = divmod(int(start), 60)
+        return f"{minutes:02d}:{seconds:02d}"
+
+    def draw(self, row):
+        key, start, end, source, target, warning = row
+        prev = self.previous
+        if not (prev and key != "?" and prev[0] == key and start is not None
+                and prev[2] is not None and 0 <= start-prev[2] <= 3):
+            self.box.insert("end", "●  " + self.label(key) + "    " + self.stamp(start) + "\n", (key,))
+        else:
+            self.box.insert("end", self.stamp(start) + "   ", ("source",))
+        self.box.insert("end", source+"\n", ("source",))
+        if warning:
+            self.box.insert("end", warning+"\n", ("warning",))
+        self.box.insert("end", target+"\n", ("target",))
+        self.previous = row
+        self.visible += 1
+
+    def refresh(self, *_):
+        self.previous, self.visible = None, 0
+        self.box.configure(state="normal")
+        self.box.delete("1.0", "end")
+        for row in self.rows:
+            if self.matches(row):
+                self.draw(row)
+            else:
+                self.previous = None
+        self.box.configure(state="disabled")
+        self.box.see("end")
+        self.count.configure(text=f"{self.visible} / {len(self.rows)} 발화")
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -638,9 +783,15 @@ class App:
                    command=self.open_transcripts_folder,
                    style="LT.TButton").pack(side="right", padx=(0, 7))
 
-        transcript = ttk.Panedwindow(outer, orient="vertical")
+        views = ttk.Notebook(outer)
+        views.pack(fill="both", expand=True, pady=(0, 7))
+        page = ttk.Frame(views, style="LTCard.TFrame")
+        views.add(page, text="  화자별 대화  ")
+        self.conversation = Conversation(page, colors)
+        transcript = ttk.Panedwindow(views, orient="vertical")
+        views.add(transcript, text="  원문 / 번역 분할  ")
         self.transcript_splitter = transcript
-        transcript.pack(fill="both", expand=True, pady=(0, 7))
+
 
         def transcript_pane(label_text):
             pane = ttk.Frame(transcript, style="LTCard.TFrame", padding=(13, 10))
@@ -980,6 +1131,9 @@ class App:
 
     def clear_output(self):
         """Clear displayed captions without stopping capture or deleting TXT logs."""
+        if hasattr(self, "conversation"):
+            self.conversation.reset()
+            self.conversation.pending.configure(text="")
         self.original.delete("1.0", "end")
         self.translated.delete("1.0", "end")
         self.overlay_text.config(text="")
@@ -1782,6 +1936,9 @@ class App:
         # Starting confirms the visible source, so future launches restore it
         # even if it was the Windows default on this very first run.
         self.remember_selected_device()
+        if hasattr(self, "conversation"):
+            self.conversation.reset()
+            self.conversation.pending.configure(text="화자 추정 중 · 짧은 발화는 미확인으로 표시됩니다")
         self.session_started_at = datetime.datetime.now()
         self.session_record_path = None
         self.session_summary_path = None
@@ -1883,8 +2040,7 @@ class App:
                 model=self._cached_model,
                 translate=translate_cached,
                 translate_final=hy_backend.translate_final if hy_backend is not None else None,
-                split_dialogue=hy_backend is not None and
-                    getattr(self, "session_hym_version", "Hy-MT2") == "Hy-MT3",
+                split_dialogue=True,
                 quality_mode=(engine in ("argos", "hymt")),
                 quality_priority=quality_priority,
                 emit_status=lambda status: self.events.put(
@@ -2070,15 +2226,22 @@ class App:
                     self.last_original_at = time.monotonic()
                     self.original.insert("end", data + "\n")
                     self.original.see("end")
+                    if hasattr(self, "conversation"):
+                        self.conversation.pending.configure(text="번역 중 · " + data[:85])
                 elif kind == "preview":
                     self._show_translation_preview(data)
                 elif kind == "result":
                     original, translated = data
                     self._show_translation_preview("")
-                    self._last_confirmed_overlay = translated
+                    overlay = translated
+                    if hasattr(self, "conversation"):
+                        label, caption = self.conversation.append(original, translated)
+                        overlay = label + "  " + caption
+                        original = "[" + label + "] " + original
+                    self._last_confirmed_overlay = overlay
                     self.translated.insert("end", translated + "\n")
                     self.translated.see("end")
-                    self.overlay_text.config(text=translated)
+                    self.overlay_text.config(text=overlay)
                     self.save_transcript(original, translated)
                 elif kind == "summary_status":
                     self.status.set(data)

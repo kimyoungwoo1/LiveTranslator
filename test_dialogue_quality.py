@@ -146,3 +146,39 @@ class Dialogue(unittest.TestCase):
         self.assertEqual(b.translate_final("Usually it is 30 days.", "en", can_review=lambda: True,
                                            previous_source="Terms"), "통상 30일입니다.")
         self.assertEqual(b.translate.call_args.kwargs["previous_source"], "Terms")
+
+class SpeakerTests(unittest.TestCase):
+    def test_assignment_and_change(self):
+        t = np.arange(16000)/16000
+        low = np.sin(2*np.pi*125*t).astype(np.float32)
+        high = np.sin(2*np.pi*245*t).astype(np.float32)
+        v = sp.SessionVoices()
+        v.feed(np.concatenate((low,np.zeros(3200),high)), 0)
+        self.assertIsNone(v.signature(np.zeros(16000)))
+        words = [(0,1,"Hello",.9),(1.2,2.2,"hi",.9)]
+        turns = list(sp.dialogue_turns("Hello hi", words, v, True))
+        self.assertEqual([(str(x),x.speaker,x.start) for x in turns], [("Hello","A",0),("hi","B",1.2)])
+        v.feed(low*.3, 2.2)
+        self.assertEqual(v.assign(2.2,3.2), "A")
+        self.assertEqual(v.assign(0,.1), "?")
+        self.assertFalse(sp.SessionVoices().centers)
+
+    def test_capacity(self):
+        v = sp.SessionVoices()
+        v.centers = [(i, np.zeros(16)) for i in range(8)]
+        with patch.object(v, "signature", return_value=(15, np.zeros(16))):
+            self.assertEqual(v.assign(0,1), "?")
+
+    def test_conversation(self):
+        b = sp.TimedSentenceBuffer(4)
+        words = [(0,1,'60',.9),(1,2,'days',.9),(2,3,"I'm",.9),(3,4,'not',.9),(4,5,'sure.',.9)]
+        b.add_words(words[:2])
+        items = b.add_words(words[2:], final=True)
+        self.assertEqual(len(items),1)
+        turns = list(sp.dialogue_turns(items[0][0], b.spans[0], sp.SessionVoices(), True))
+        self.assertEqual(turns, ["60 days.", "I'm not sure."])
+        self.assertEqual(turns[1].start, 2)
+        self.assertEqual(sp.split_dialogue_units("I need a favor a favor."), ["I need a favor.", "a favor?"])
+        self.assertIn("거래", sp.polite_reply("And we appreciate your business Andrea."))
+        self.assertIn("배송 시", sp.polish_korean("They pay on delivery.", "선불 결제를 하십니다."))
+        self.assertIn("30일", sp.checked_translation("60 days", "30일", {}))

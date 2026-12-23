@@ -1,15 +1,15 @@
 {
-  "version": "0.8.0",
+  "version": "0.9.0",
   "min_bootstrap": "0.6.0",
-  "notes": "Hy-MT 영어 번역 모드 3종(비즈니스·기술 회의·일반 대화), 이름·숫자·단위·부정 표현 검사와 선택적 재번역, 원문 확인 안내, 대화 경계 및 한국어 문체 보정, 모델별 품질 비교 개선.",
+  "notes": "화자별 대화 탭 · 로컬 음성 특징 기반 최대 8개 화자 그룹 추정 · 이름 변경과 검색, 화자별 필터, 발화 시간 및 자막·TXT 표시. 경고와 번역을 함께 표시합니다. 영어 품질 우선 모드를 권장합니다.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.8.0/app_core.py",
-      "git_sha1": "f98873a8ae578d4390af963044ab8e3a8bf5b55b"
+      "path": "updates/v0.9.0/app_core.py",
+      "git_sha1": "48d0d959a48404588f4283770333aeee36cb4508"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.8.0/streaming_pipeline.py",
-      "git_sha1": "29d2420539356c397aebaf2daa5640e696056efb"
+      "path": "updates/v0.9.0/streaming_pipeline.py",
+      "git_sha1": "770736b78b8c73c36954f325e4918915baa5c879"
     }
   }
 }
