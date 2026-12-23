@@ -593,7 +593,8 @@ class Conversation:
         if key not in self.seen:
             self.seen.append(key)
             self.choices.configure(values=["전체"] + ["화자 "+k if k != "?" else "미확인 ?" for k in sorted(self.seen)])
-        intro_source = re.sub(r"^(?:(?:Hi|Hello) )?[A-Z][a-z]+, (?=[Ii]t['’]s [A-Z][a-z]+ (?:here|from) )", "", source)
+        intro_source = re.sub(r"^(Hi|Hello)\s*[-–—]\s*",r"\1 ",source)
+        intro_source = re.sub(r"^(?:(?:Hi|Hello) )?[A-Z][a-z]+, (?=[Ii]t['’]s [A-Z][a-z]+ (?:here|from) )", "", intro_source)
         intro_source = re.sub(r"^[Ii]t['’]s ", "It's ", intro_source)
         intro = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", intro_source)
         renamed = False
@@ -680,6 +681,8 @@ class App:
         root.title(f"LiveTranslator v{updater.current_version()} - 실시간 한국어 자막")
         root.geometry("880x710")
         self.events = queue.Queue()
+        self.user_stopped = False
+        self.session_failure = ""
         self.stop_signal = threading.Event()
         self.worker = None
         self._cached_model = None
@@ -1595,7 +1598,7 @@ class App:
             return False
         chat = self.conversation
         rows, fixed = list(chat.rows), set(chat.fixed)
-        labels = {k: chat.label(k) for k in chat.palette}
+        labels = {r[0]: chat.label(r[0]) for r in rows}
         langs = dict(chat.languages)
         saved = set(self._saved_rows)
         # Never persist a grouped paragraph containing unsaved speech.
@@ -1612,7 +1615,10 @@ class App:
         def work():
             backend = None
             output = []
+            warnings = 0
             def publish(n,total,group,target,warning):
+                nonlocal warnings
+                warnings += bool(warning)
                 stamp = Conversation.stamp(group["start"])
                 text = f'{stamp}  {labels[group["key"]]}\n'
                 if warning:
@@ -1629,6 +1635,8 @@ class App:
                 backend.start(cancel,lambda _:None)
                 finalize_dialogue(rows,fixed,langs,backend,cancel,publish)
                 status = "최종 번역 중지 · 실시간 기록 유지" if cancel.is_set() else "최종 번역 완료"
+                if warnings and not cancel.is_set():
+                    status = f"최종 번역 검토 필요 · {warnings}개 구간 확인"
                 if path and output and not cancel.is_set():
                     dest = path.with_name(path.stem+"_최종번역.txt")
                     with dest.open("x",encoding="utf-8-sig") as handle:
@@ -2515,6 +2523,8 @@ class App:
             self.final_status = ("녹음 종료 후 재번역합니다." if engine=="hymt" and self.session_refine
                                  else "Hy-MT 엔진과 종료 후 재번역을 선택하세요.")
         self.session_keep_korean = self.keep_korean.get() if hasattr(self,"keep_korean") else True
+        self.user_stopped = False
+        self.session_failure = ""
         self.stop_signal = threading.Event()
         self.running = True
         self.set_live_indicator("running")
@@ -2540,9 +2550,21 @@ class App:
         self.worker.start()
         self._set_setup_collapsed(True)
 
+    def end_problem(self, diagnostics):
+        if self.session_failure:
+            return "실시간 번역 중단 · "+self.session_failure
+        if not self.user_stopped:
+            return "예기치 않은 종료 · 자동 최종 번역을 보류했습니다."
+        if self.conversation.queued:
+            return f"번역 미처리 {len(self.conversation.queued)}건 · 원문 확인 필요"
+        if not diagnostics:
+            return "녹음 시작 전 중지"
+        return ""
+
     def stop(self):
         if not self.running:
             return
+        self.user_stopped = True
         self.stop_signal.set()
         self.set_live_indicator("stopping")
         self.stop_btn.config(state="disabled")
@@ -2639,6 +2661,8 @@ class App:
                 if engine in ("hymt", "argos") else None,
                 stop_event=self.stop_signal,
             )
+            if skipped_audio or skipped_translation:
+                self.events.put(("error",f"일부 누락 · 음성 {skipped_audio}개 · 번역 {skipped_translation}개"))
             self.events.put(("speaker_review", voices.reconciliation()))
             diagnostics = (
                 f"Whisper {model_name} · 기본 구간 {seconds}초 · "
@@ -2805,6 +2829,8 @@ class App:
                         f"코드 업데이트 v{data} 다운로드를 완료했습니다.\n지금 재시작할까요?"):
                         self.restart_app()
                 elif kind == "error":
+                    if self.running:
+                        self.session_failure = str(data)[:180]
                     self._model_loading_started = None
                     self._model_loading_name = None
                     self.status.set(f"오류: {data}")
@@ -2877,8 +2903,13 @@ class App:
                     self.summary_running = False
                     self.status.set(f"AI 요약 TXT 생성 실패 · {data[:140]}")
                 elif kind == "ended":
+                    problem = self.end_problem(data)
                     if hasattr(self,"conversation"):
-                        self.conversation.clear_drafts()
+                        chat = self.conversation
+                        for turn in list(chat.queued.values()):
+                            chat.append(turn,"⚠ 번역 미처리 · "+str(turn))
+                        chat.clear_drafts()
+                        chat.pending.configure(text=problem or "실시간 번역 처리 종료")
                     self._show_translation_preview("")
                     if data and self.session_record_path is not None:
                         try:
@@ -2888,7 +2919,10 @@ class App:
                             self.status.set(f"오류: 처리 진단 저장 실패 · {exc}")
                     self._model_loading_started = None
                     self._model_loading_name = None
-                    if not self.start_refinement():
+                    if problem:
+                        self.final_update(problem)
+                        self.status.set(problem)
+                    elif not self.start_refinement():
                         self._start_ai_summary()
                     self.running = False
                     self.set_live_indicator("idle")
@@ -2897,7 +2931,7 @@ class App:
                     if hasattr(self, "profile_combo"):
                         self.profile_combo.config(state="readonly")
                     self.stop_btn.config(state="disabled")
-                    if self.stop_signal.is_set() and not self.status.get().startswith(("오류:", "오디오 캡처 오류:")):
+                    if not problem and not self.summary_running and self.stop_signal.is_set() and not self.status.get().startswith(("오류:", "오디오 캡처 오류:")):
                         self.status.set(f"중지 완료 · {data}" if data else "중지 완료")
         except queue.Empty:
             pass

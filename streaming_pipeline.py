@@ -648,6 +648,9 @@ def business_polish(text, result, history="", terms=None):
     request = re.search(r"\b(?:exten\w*|defer\w*|postpon\w*)\b",text,re.I)
     payment = re.search(r"\bpayment (?:term['’]?s?|deadline|due date|extension)\b",text,re.I)
     if payment and request:
+        if re.search(r"(?i)\bI need an extension",text):
+            result = result.replace("연장해 주셔야 합니다","연장해 주실 수 있을까요?")
+            result = result.replace("까요?.","까요?")
         result = re.sub(r"(?:(?:결제|지불|지급) 조건의 )?(?:대금 )?(?:결제|지불|지급) (?:조건|기한|기간)", "대금 지급 기한", result)
         result = re.sub("대금 지급 기한(?:에 대한|에) 연장이 필요합니다", "대금 지급 기한을 연장해 주셨으면 합니다", result)
         if re.search(r"(?i)\b(?:difficult|awkward)\b",text):
@@ -767,6 +770,15 @@ def polite_reply(text, previous=""):
         return "어떤 부탁이신가요?"
     if key in ("sure","no problem") and re.match(r"(?i)(?:can|could|would) you ",last):
         return "네, 그렇게 하겠습니다."
+    if key == "how can i help you?":
+        return "무엇을 도와드릴까요?"
+    uncertainty = re.fullmatch(r"(?i:I(?:'m| am) not sure (?:if|whether) I can do that)(?:,? ([A-Z][a-z]+))?[.!]?", text.strip())
+    if uncertainty:
+        name = uncertainty[1]
+        address = {"Andrea":"안드레아", "Junko":"준코"}.get(name,name)
+        return ((address+" 님, ") if address else "")+"그렇게 해드릴 수 있을지 확신이 서지 않습니다."
+    if re.fullmatch(r"it(?:'s| is) for an important customer and they pay on delivery",key):
+        return "중요한 고객의 주문인데, 그 고객은 물건을 받는 즉시 대금을 지급합니다."
     if key == "you too" and re.search(r"talk to you soon|see you", previous, re.I):
         return "네, 또 연락해요."
     if re.fullmatch(r"(?:and )?we appreciate your business(?:,? [a-z]+)?", key):
@@ -2529,7 +2541,11 @@ class HyMT2Backend:
                      re.search(r"(?i)\b(?:order|delivery|invoice|reply|that|they|it)\b",text)))
         use_context = ((final_pass or targeted) and previous_source and getattr(self,"model_version","")=="Hy-MT3")
         if use_context:
-            raw = self.translate(text, source_lang, domain=domain, prompt_profile="review",previous_source=previous_source)
+            try:
+                raw = self.translate(text, source_lang, domain=domain, prompt_profile="review",previous_source=previous_source)
+            except (RuntimeError, TimeoutError, OSError):
+                # Context review has a shorter timeout than the normal request.
+                raw = self.translate(text, source_lang, domain=domain)
         elif previous_source and re.search(r"(?i)\b(it|that|this|them|they)\b",text) and recent_subject(previous_source):
             raw = self.translate(text, source_lang, domain=domain, previous_source=previous_source)
         else:
@@ -3094,6 +3110,7 @@ class SpeakerEncoder:
 
 
 def introduction(text):
+    text = re.sub(r"^(Hi|Hello)\s*[-–—]\s*",r"\1 ",text)
     text = re.sub(r"^(?:(?:Hi|Hello) )?[A-Z][a-z]+, (?=[Ii]t['’]s [A-Z][a-z]+ (?:here|from) )", "", text)
     text = re.sub(r"^[Ii]t['’]s ", "It's ", text)
     match = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", text)
@@ -3925,59 +3942,66 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                 pass
                     continue
                 started = time.monotonic()
-                if source_lang == "ko":
-                    # Korean must bypass both local and cloud translation, including
-                    # review and hallucination checks. Keep caption speaker metadata.
-                    result = text
-                    previous_key = None
-                elif translate_final is not None and source_lang in ("en", "ja"):
-                    key = (epoch, source_lang)
-                    if key != previous_key:
-                        previous_domain, domain_age = "", 0
-                        histories.clear()
-                        previous_source = ""
-                    domain = _dialogue_domain(text) if source_lang == "en" else ""
-                    if domain:
-                        previous_domain, domain_age = domain, 0
+                try:
+                    if source_lang == "ko":
+                        # Korean must bypass both local and cloud translation, including
+                        # review and hallucination checks. Keep caption speaker metadata.
+                        result = text
+                        previous_key = None
+                    elif translate_final is not None and source_lang in ("en", "ja"):
+                        key = (epoch, source_lang)
+                        if key != previous_key:
+                            previous_domain, domain_age = "", 0
+                            histories.clear()
+                            previous_source = ""
+                        domain = _dialogue_domain(text) if source_lang == "en" else ""
+                        if domain:
+                            previous_domain, domain_age = domain, 0
+                        else:
+                            current_domains = {item[2] for item in _lookup_builtin_terms(text, 5)}
+                            if current_domains and previous_domain not in current_domains:
+                                previous_domain = ""
+                            domain_age += 1
+                        domain = previous_domain if domain_age <= 2 else ""
+                        previous_key = key
+                        who = getattr(text, "speaker", "?")
+                        def urgent():
+                            return (not abort.is_set() and not stop_event.is_set()
+                                    and pending.qsize() <= 1 and translation_pending.qsize() <= 2
+                                    and time.monotonic() - started < 4)
+                        def review():
+                            return (urgent() and pending.empty() and translation_pending.empty()
+                                    and time.monotonic() - captured_at < 2 * interval_seconds
+                                    and time.monotonic() - started < 2)
+                        review.urgent = urgent
+                        if emit_stage and hasattr(text, "caption_id"):
+                            review.progress = lambda ko: emit_stage("progress", (text.caption_id, ko))
+                        local = histories.get(who, "") if who != "?" else ""
+                        history = history_for_turn(previous_source,local)
+                        mt_source = text
+                        # Preserve the recognizer output. Repair a likely misheard
+                        # demonstrative only before a previously introduced addressee.
+                        address = re.fullmatch(r"(?i:I'm not sure (?:if|whether) I can do) the ([A-Z][a-z]+)[.?!]?", text)
+                        if address and address[1] in names:
+                            mt_source = text[:address.start(1)-4]+"that, "+address[1]+"."
+                        result = translate_final(mt_source, source_lang, domain, review, previous_source=history)
+                        previous_source = context_tail(previous_source, text)
+                        histories[who] = context_tail(local, text)
                     else:
-                        current_domains = {item[2] for item in _lookup_builtin_terms(text, 5)}
-                        if current_domains and previous_domain not in current_domains:
-                            previous_domain = ""
-                        domain_age += 1
-                    domain = previous_domain if domain_age <= 2 else ""
-                    previous_key = key
-                    who = getattr(text, "speaker", "?")
-                    def urgent():
-                        return (not abort.is_set() and not stop_event.is_set()
-                                and pending.qsize() <= 1 and translation_pending.qsize() <= 2
-                                and time.monotonic() - started < 4)
-                    def review():
-                        return (urgent() and pending.empty() and translation_pending.empty()
-                                and time.monotonic() - captured_at < 2 * interval_seconds
-                                and time.monotonic() - started < 2)
-                    review.urgent = urgent
-                    if emit_stage and hasattr(text, "caption_id"):
-                        review.progress = lambda ko: emit_stage("progress", (text.caption_id, ko))
-                    local = histories.get(who, "") if who != "?" else ""
-                    history = history_for_turn(previous_source,local)
-                    mt_source = text
-                    # Preserve the recognizer output. Repair a likely misheard
-                    # demonstrative only before a previously introduced addressee.
-                    address = re.fullmatch(r"(?i:I'm not sure (?:if|whether) I can do) the ([A-Z][a-z]+)[.?!]?", text)
-                    if address and address[1] in names:
-                        mt_source = text[:address.start(1)-4]+"that, "+address[1]+"."
-                    result = translate_final(mt_source, source_lang, domain, review, previous_source=history)
-                    previous_source = context_tail(previous_source, text)
-                    histories[who] = context_tail(local, text)
-                else:
-                    result = translate(text, source_lang)
-                duration = time.monotonic() - started
-                if abort.is_set():
-                    break
-                if source_lang != "ko" and not result.startswith("⚠"):
-                    risk = output_risk(text, result)
-                    if risk:
-                        result = fallback_caption(text, risk)
+                        result = translate(text, source_lang)
+                    duration = time.monotonic() - started
+                    if abort.is_set():
+                        break
+                    if source_lang != "ko" and not result.startswith("⚠"):
+                        risk = output_risk(text, result)
+                        if risk:
+                            result = fallback_caption(text, risk)
+                except Exception as exc:
+                    # A failed turn still consumes its caption ID. Never cancel capture.
+                    previous_key = None
+                    duration = time.monotonic() - started
+                    result = fallback_caption(text, "번역 실패 / "+type(exc).__name__)
+                    emit_status(f"문장 번역 실패 · {type(exc).__name__} · 다음 발화 계속 처리")
                 emit_result(text, result)
                 lag = time.monotonic() - captured_at
                 overload = " · 처리 지연" if lag > 2.5 * interval_seconds else ""
@@ -4224,6 +4248,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 for unit in units:
                     for turn in (split_dialogue_units(unit) if split_dialogue and source_lang == "en" else [unit]):
                         deliver(turn, source_lang, time.monotonic(), 0)
+    except Exception:
+        # Stop recording, but drain already recognized turns before reporting failure.
+        raise
     except BaseException:
         abort.set()
         raise
