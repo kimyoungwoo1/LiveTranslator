@@ -301,6 +301,7 @@ class App:
 
     def persist(self):
         SETTINGS.write_text(json.dumps({
+            "meeting_mode": self.meeting_mode.get() if hasattr(self, "meeting_mode") else self.settings.get("meeting_mode", "비즈니스"),
             "user_terms": self.settings.get("user_terms", {}),
             "language": self.language.get(), "model": self._recognition_options()[0],
             "asr_mode": self.model.get(),
@@ -563,8 +564,16 @@ class App:
                    style="LT.TButton").pack(side="left", padx=(6, 0))
         ttk.Button(tools, text="음성 품질 검사", command=self.run_audio_quality_check,
                    style="LT.TButton").pack(side="left", padx=(6, 0))
-        ttk.Button(engine_card, text="영어 사용자 용어 사전 (Hy-MT)", command=self.edit_terms,
-                   style="LT.TButton").pack(anchor="w", pady=4)
+        meeting_row = ttk.Frame(engine_card, style="LTCard.TFrame")
+        meeting_row.pack(fill="x")
+        self.meeting_mode = tk.StringVar(value=self.settings.get("meeting_mode", "비즈니스"))
+        ttk.Label(meeting_row, text="Hy-MT 영어 번역 모드", style="LTCardMuted.TLabel").pack(side="left")
+        modes = ttk.Combobox(meeting_row, state="readonly", width=12, textvariable=self.meeting_mode,
+                            values=("비즈니스", "기술 회의", "일반 대화"))
+        modes.pack(side="left", padx=8)
+        modes.bind("<<ComboboxSelected>>", self.set_meeting_mode)
+        ttk.Button(meeting_row, text="사용자 용어 사전", command=self.edit_terms,
+                   style="LT.TButton").pack(side="left", pady=4)
         self.engine_hint_label = ttk.Label(
             engine_card,
             text="Hy-MT2 / Hy-MT3 최초 설치에는 모델 및 CPU 실행기 다운로드가 필요합니다. "
@@ -1358,6 +1367,11 @@ class App:
             target=install_task, name="HyMT2Installer", daemon=True
         ).start()
 
+    def set_meeting_mode(self, event=None):
+        self.settings["meeting_mode"] = self.meeting_mode.get()
+        self.persist()
+        self.status.set("번역 모드 저장 완료 · 다음 세션부터 적용")
+
     def edit_terms(self):
         from streaming_pipeline import parse_terms
         dialog = tk.Toplevel(self.root)
@@ -1460,16 +1474,15 @@ class App:
             for version, folder, server_path in versions:
                 backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
                 backend.user_terms = dict(self.settings.get("user_terms", {}))
+                backend.mode = self.settings.get("meeting_mode", "비즈니스")
                 try:
                     backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
-                    if version == "Hy-MT3" or len(versions) == 1:
-                        for result in backend.compare_translation_profiles([(source, lang)]):
-                            label = {"legacy": "기존", "previous": "v0.6.74", "basic": "기본", "style": "개선"}.get(result["profile"], result["profile"])
-                            lines.append(f'{version} {label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
-                    else:
-                        started = time.monotonic()
-                        translation = backend.translate(source, lang)
-                        lines.append(f"{version} ({time.monotonic() - started:.2f}초)\n{translation}")
+                    for result in backend.compare_translation_profiles([(source, lang)]):
+                        label = {"legacy": "기존", "previous": "v0.6.74", "basic": "기본", "style": "개선"}.get(result["profile"], result["profile"])
+                        if result.get("quality"):
+                            check = result["quality"]
+                            label += f" · 규칙 점수 {check['score']}/100 " + ", ".join(check["issues"])
+                        lines.append(f'{version} {label} ({result["seconds"]:.2f}초)\n{result["translation"]}')
                 except Exception as exc:
                     lines.append(f"{version} 비교 실패: {exc}")
                 finally:
@@ -1528,7 +1541,7 @@ class App:
             try:
                 from faster_whisper import WhisperModel
                 from streaming_pipeline import (decode_local_audio, replay_recognition, HyMT2Backend, hym_ready,
-                    split_dialogue_units, _split_long_english_batch)
+                    split_dialogue_units, _split_long_english_batch, quality_check, normalize_names)
                 audio = decode_local_audio(str(source), max_seconds=900)
                 if not 0 < len(audio) <= 15 * 60 * 16000:
                     raise ValueError("녹음 길이는 최대 15분입니다.")
@@ -1553,7 +1566,8 @@ class App:
                           "note": "Sequential offline replay; no live queue or concurrent load. WER only if reference supplied; translation quality requires human review."}
                 # The same finalized input is used for each engine. Keep only
                 # one llama-server alive at a time and record failures honestly.
-                inputs = [turn for text in results[-1]["translation_inputs"]
+                names = set()
+                inputs = [normalize_names(turn, names) for text in results[-1]["translation_inputs"]
                     for unit in _split_long_english_batch(text)
                     for turn in split_dialogue_units(unit)]
                 for version in ("Hy-MT2", "Hy-MT3"):
@@ -1569,19 +1583,21 @@ class App:
                     backend = HyMT2Backend(folder, server_path=server_path, model_version=version)
                     rows = []
                     backend.user_terms = dict(settings.get("user_terms", {}))
+                    backend.mode = settings.get("meeting_mode", "비즈니스")
                     try:
                         backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
                         for i, text in enumerate(inputs, 1):
                             self.events.put(("status", f"{version} 번역 품질 검사 · {i}/{len(inputs)}"))
                             started = time.monotonic()
-                            if version == "Hy-MT3":
-                                translation = backend.translate_final(text, "en", can_review=lambda: True,
-                                    previous_source="\n".join(inputs[max(0, i-3):i-1])[-180:])
-                            else:
-                                translation = backend.translate(text, "en")
-                            rows.append({"source": text, "korean": translation,
+                            translation = backend.translate_final(text, "en", can_review=lambda: True,
+                                previous_source="\n".join(inputs[max(0, i-6):i-1])[-480:])
+                            check = quality_check(text, translation, backend.user_terms)
+                            if translation.startswith("⚠"):
+                                check = {"score": 0, "issues": [translation.partition(" · ")[0]]}
+                            rows.append({"source": text, "korean": translation, "quality": check,
                                          "seconds": round(time.monotonic()-started, 3)})
                         report["translation"].append({"model": version, "rows": rows,
+                            "score": round(sum(row["quality"]["score"] for row in rows)/len(rows), 1) if rows else None,
                             "seconds": round(sum(row["seconds"] for row in rows), 3)})
                     except Exception as exc:
                         report["translation"].append({"model": version, "rows": rows, "error": str(exc)})
@@ -1601,7 +1617,7 @@ class App:
                 for item in report["translation"]:
                     lines.append(f"{item['model']}: " + (
                         f"실패 · {item['error']}" if "error" in item else
-                        "미설치" if "skipped" in item else f"번역 {item['seconds']:.2f}초"))
+                        "미설치" if "skipped" in item else f"번역 {item['seconds']:.2f}초 · 규칙 점수 {item.get('score')} / 100"))
                 lines.append("번역 품질 우열 및 실제 회의 지연은 이 수치만으로 판단할 수 없습니다.")
                 self.events.put(("audio_quality_report", ("\n".join(lines), str(report_path))))
             except Exception as exc:
@@ -1841,6 +1857,7 @@ class App:
                     model_version=getattr(self, "session_hym_version", "Hy-MT2")
                 )
                 hy_backend.user_terms = dict(self.settings.get("user_terms", {}))
+                hy_backend.mode = self.settings.get("meeting_mode", "비즈니스")
                 hy_backend.start(
                     self.stop_signal,
                     lambda msg: self.events.put(("status", msg)),
@@ -1865,8 +1882,7 @@ class App:
                 language=language,
                 model=self._cached_model,
                 translate=translate_cached,
-                translate_final=hy_backend.translate_final if hy_backend is not None and
-                    getattr(self, "session_hym_version", "Hy-MT2") == "Hy-MT3" else None,
+                translate_final=hy_backend.translate_final if hy_backend is not None else None,
                 split_dialogue=hy_backend is not None and
                     getattr(self, "session_hym_version", "Hy-MT2") == "Hy-MT3",
                 quality_mode=(engine in ("argos", "hymt")),

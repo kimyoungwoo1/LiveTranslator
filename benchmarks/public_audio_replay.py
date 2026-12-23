@@ -48,7 +48,7 @@ def main():
         report["results"].append(result)
         print(json.dumps({k:v for k,v in result.items()
                           if k not in ("recognized","translation_inputs")}, ensure_ascii=False), flush=True)
-    output = ROOT / "benchmarks" / "results" / "public_asr_v070.json"
+    output = ROOT / "benchmarks" / "results" / "public_asr_current.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     import os
@@ -59,6 +59,13 @@ def main():
             for row in report["results"]:
                 handle.write(f"|{row['path']}|{row['wer']['wer']:.2%}|{row['compute_rtf']}|{row['audio_seconds']}|\n")
             handle.write("\nReal read speech, not meeting audio. Translation and live latency are not measured here.\n")
+
+    # v0.7.0 on this same five-recording sample scored 11.92% timed WER.
+    # Allow 3 absolute points of variation, and compare both paths on this host.
+    legacy, timed = (row["wer"]["wer"] for row in report["results"])
+    if timed > .1492 or timed > legacy + .03:
+        raise SystemExit(f"ASR regression: timed {timed:.2%}, legacy {legacy:.2%}")
+
 
 if __name__ == "__main__":
     main()

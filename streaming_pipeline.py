@@ -535,7 +535,9 @@ def normalize_names(text, known):
         word = match[1]
         variants = [n for n in known if n.replace("k", "c") == word.replace("k", "c")]
         return variants[0] if len(variants) == 1 else word
-    return re.sub(r"(?<=, )([A-Z][a-z]{3,})(?=[.!?]?$)", address, text)
+    text = re.sub(r"(?<=, )([A-Z][a-z]{3,})(?=[.!?]?$)", address, text)
+    return re.sub(r"(?<=great )([A-Z][a-z]{3,})(?=,)", address,
+                  re.sub(r"(?<=again )([A-Z][a-z]{3,})(?=,)", address, text))
 
 
 def polite_reply(text, previous=""):
@@ -1929,13 +1931,17 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain="", previous_s
     if source_lang == "en":
         for pattern, hint in (
             (r"\bpayment terms?\b", "payment terms = 결제 조건 (use 지급 기한 for an extension)"),
-            (r"\bcash flow problems?\b", "cash flow problems = 자금 사정이 어려움"),
+            (r"\bcash flow problems?\b", "cash flow problems = 자금 문제"),
             (r"\bsame size order\b", "same size order = 같은 규모의 주문"),
             (r"\bkeep an eye out for\b", "keep an eye out for = 기다렸다가 확인하다"),
             (r"\bspeaking[.!]?$", "For telephone introductions use 이름 + 입니다"),
         ):
             if re.search(pattern, text, re.I):
                 guidance += hint + ". "
+    if source_lang == "en" and re.search(r"\busually\b.*\d+ days?", text, re.I):
+        guidance += "The days are a standard duration, not elapsed time. "
+    if source_lang == "en" and re.search(r"\bexten\w*", text, re.I) and "payment term" in text.lower():
+        guidance += "Use 결제 기한 연장 for a request to defer payment. "
     # Only a fixed domain label is shared, never a previous English or Korean
     # utterance, names, numbers, or inferred speaker identities.
     topic = _DIALOGUE_DOMAINS.get(domain, "")
@@ -1950,11 +1956,144 @@ def _build_hym3_prompt(text, source_lang, profile="style", domain="", previous_s
         if previous_source:
             # This is actual previously confirmed English, never a guessed
             # topic or an earlier Korean translation. Only optional review uses it.
-            reference += "Previous utterance (context only; do NOT translate or repeat):\n" + previous_source[-180:] + "\n\nCURRENT utterance follows.\n"
+            reference += "Previous utterance (context only; do NOT translate or repeat):\n" + previous_source[-480:] + "\n\nCURRENT utterance follows.\n"
     return (reference + "Translate the following text into Korean. "
             "Note that the translation style must strictly conform to [" + style + "]. "
             + guidance + "Output only the translation. Do not add or omit speech.\n\n"
             + source[:5000])
+
+MODES = {
+    "비즈니스": "Use courteous workplace Korean. Express offers, terms and deadlines precisely.",
+    "기술 회의": "Use concise Korean engineering terminology. Keep identifiers, ports, IPs and policy names verbatim.",
+    "일반 대화": "Use conversational Korean 해요체. Preserve tone without dropping politeness.",
+}
+
+
+def context_tail(history, text):
+    return "\n".join((history.splitlines() + [text])[-5:])[-480:]
+
+
+def protected_names(source):
+    # Trust explicit introductions, direct address and technical identifiers.
+    hits = re.findall(r"\b(?:Hi|Hello|Dear|Thanks again|Thank you|Hold on|That's great|I'm|It's|This is),? ([A-Z][a-z]{2,})\b", source)
+    hits += re.findall(r", ([A-Z][a-z]{2,})(?=[.!?]?$)", source)
+    hits += re.findall(r"\b(?:[A-Z]{2,}[0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]+|Zscaler)\b", source)
+    return list(dict.fromkeys(h for h in hits if h not in {
+        "OK", "AM", "PM", "GB", "MB", "KB", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday", "Sunday", "Yes", "No", "Sure", "Right"}))
+
+
+def name_renderings(source, terms):
+    aliases = {"Andrea": "안드레아", "Junko": "준코"}
+    lower = {k.casefold(): v for k, v in terms.items()}
+    return {name: lower.get(name.casefold(), aliases.get(name, name))
+            for name in protected_names(source)}
+
+
+def meeting_prompt(text, mode, terms):
+    names = name_renderings(text, terms)
+    keep = " ".join(f"{key} → {value}." for key, value in names.items())
+    style = MODES.get(mode, MODES["비즈니스"])
+    constraints = (" Keep numbers in source order, dates in original format, units, IP addresses and negation. "
+                   "Inflect terms naturally. Omit redundant pronouns only when unambiguous. ")
+    if keep:
+        constraints += "Use these names exactly: " + keep
+    hints = term_hints(text, terms)
+    if hints:
+        constraints += " User terminology takes precedence over generic examples. "
+    return style + constraints + "\n" + hints
+
+
+def polish_korean(source, result):
+    # Only edit complete grammatical patterns, never arbitrary stems.
+    result = re.sub(r"자금 사정이 어려움(이|을|은)", lambda m: "자금 문제" +
+                    {"이": "가", "을": "를", "은": "는"}[m[1]], result)
+    result = re.sub(r"([가-힣]+)죠,? 맞나요\?", r"\1죠?", result)
+    result = re.sub(r"(^|[.!?]\s+)당신은\s+(?=[^.!?]+[?])", r"\1", result)
+    if re.search(r"\bit works both ways\b", source, re.I):
+        result = result.replace("이는 상호적인 관계입니다", "서로에게 도움이 되는 일이죠")
+    if re.search(r"\bexten\w*\b", source, re.I) and re.search(r"payment terms?", source, re.I):
+        result = result.replace("결제 조건을 연장", "결제 기한을 연장").replace("결제 조건 연장", "결제 기한 연장")
+    endings = {"지 않아": "지 않습니다", "겠어": "겠습니다", "할게": "하겠습니다",
+               "고마워": "감사합니다", "몰라": "모르겠습니다", "약속해": "약속합니다",
+               "할까": "할까요", "할 수 없어": "할 수 없습니다"}
+    return re.sub("(" + "|".join(endings) + r")(?=[.!?](?:\s|$)|$)",
+                  lambda m: endings[m[1]], result).strip()
+
+
+_UNITS = {
+    "일": r"days?|일", "시간": r"hours?|hrs?|시간", "분": r"minutes?|mins?|분",
+    "초": r"seconds?|secs?|초", "밀리초": r"milliseconds?|ms|밀리초",
+    "주": r"weeks?|주", "개월": r"months?|개월", "%": r"percent|%|퍼센트",
+    "GB": r"gb|gigabytes?|기가바이트", "MB": r"mb|megabytes?|메가바이트",
+    "Mbps": r"mbps", "Gbps": r"gbps",
+}
+
+
+def facts(text):
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+    values = re.findall(r"\d+(?:[.:/-]\d+)*", text)
+    units = []
+    for key, pattern in _UNITS.items():
+        for number in re.findall(r"(\d+(?:\.\d+)?)\s*(?:" + pattern + r")(?![a-z])", text, re.I):
+            units.append((number, key))
+    return values, sorted(units)
+
+
+def quality_check(source, result, terms=None):
+    """A deterministic risk score. It does not estimate semantic accuracy."""
+    issues = {}
+    numbers, units = facts(source)
+    rendered, target_units = facts(result)
+    if numbers != rendered:
+        issues["숫자·주소·날짜"] = 45
+    if units != target_units:
+        issues["단위"] = 35
+    for name, expected in name_renderings(source, terms or {}).items():
+        if expected not in result and name not in result:
+            issues["이름·식별자"] = 40
+    negative = re.search(r"\b(?:not|never|cannot|without)\b|n['’]t\b", source, re.I)
+    target_negative = re.search(r"않|못|없|아니|아닙|불가|(?:^|\s)안\s|금지|마세요|말아|말고|말라", result)
+    positive_action = re.search(r"^(?:please )?(?:enable|allow|activate|install|open|connect|use|send)\b", source, re.I)
+    if (negative and not target_negative) or (positive_action and not negative and
+            re.search(r"지 (?:마세요|마십시오|않|말아)|(?:^|\s)안 (?:해|합)", result)):
+        issues["부정 표현"] = 35
+    if not negative and ((re.search(r"^(?:please )?(?:enable|activate)\b", source, re.I) and "비활성" in result)
+                         or (re.search(r"^(?:please )?allow\b", source, re.I) and "차단" in result)):
+        issues["부정 표현"] = 35
+    if re.search(r"\busually\b", source, re.I) and re.search("지나가는데도|경과했", result):
+        issues["통상 조건"] = 25
+    if source.rstrip().endswith("?") and not result.rstrip().endswith("?"):
+        issues["질문"] = 12
+    flags = _review_flags(source, result)
+    if polish_korean(source, result) != result.strip() or flags[2]:
+        issues["문체·문법"] = 15
+    if not result.strip() or flags[3]:
+        issues["번역 누락"] = 60
+    return {"score": max(0, 100 - sum(issues.values())), "issues": list(issues)}
+
+
+def checked_translation(source, result, terms):
+    check = quality_check(source, result, terms)
+    if set(check["issues"]) & {"숫자·주소·날짜", "단위", "이름·식별자", "부정 표현", "번역 누락", "통상 조건"}:
+        return "⚠ 원문 확인 (" + ", ".join(check["issues"]) + ") · " + source
+    return result
+
+
+def choose_translation(source, result, candidate, terms):
+    if not candidate or "\n" in candidate or not re.search("[가-힣]", candidate):
+        return result
+    if len(candidate) > max(60, 1.8 * len(result)) or len(candidate) < .5 * len(result):
+        return result
+    a, b = [quality_check(source, value, terms) for value in (result, candidate)]
+    if b["score"] > a["score"] and set(b["issues"]) < set(a["issues"]):
+        # Do not introduce a negative where neither input had one.
+        if re.search("않|못|없|아니|불가|안\\s", candidate) and not re.search(
+                "않|못|없|아니|불가|안\\s", result) and "부정 표현" not in a["issues"]:
+            return result
+        return candidate
+    return result
+
 
 def _review_flags(source, result):
     """Conservative, measurable signals; not a semantic correctness oracle."""
@@ -2063,9 +2202,10 @@ class HyMT2Backend:
         if self.model_version == "Hy-MT3" and prompt_profile != "legacy":
             prompt = _build_hym3_prompt(text, source_lang, prompt_profile, domain, previous_source)
         else:
-            prompt = _build_hym_prompt(text, source_lang, prompt_profile)
-        if source_lang == "en" and getattr(self, "user_terms", None):
-            prompt = term_hints(text, self.user_terms) + prompt
+            prompt = _build_hym_prompt(text, source_lang, "legacy" if prompt_profile == "review" else prompt_profile)
+        if source_lang == "en" and prompt_profile in ("style", "review"):
+            prompt = meeting_prompt(text, getattr(self, "mode", "비즈니스"),
+                                    getattr(self, "user_terms", {})) + prompt
         payload = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": 220, "stream": False,
@@ -2089,33 +2229,34 @@ class HyMT2Backend:
             raise RuntimeError("Hy-MT2 응답 형식을 해석할 수 없습니다.") from None
 
     def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source=""):
-        if source_lang == "en":
-            reply = polite_reply(text, previous_source)
-            if reply and not term_hints(text, getattr(self, "user_terms", {})):
-                return reply
-        result = self.translate(text, source_lang, domain=domain)
-        if (self.model_version != "Hy-MT3" or len(text) > 180
-                or not any(_review_flags(text, result))):
+        if source_lang != "en":
+            result = self.translate(text, source_lang, domain=domain)
+            if (self.model_version == "Hy-MT3" and len(text) <= 180
+                    and any(_review_flags(text, result)) and can_review()):
+                try:
+                    candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain)
+                    return _prefer_review(text, result, candidate)
+                except Exception:
+                    pass
             return result
-        if not can_review():
-            return result
-        try:
-            # Real previous utterance is useful for short pronoun-heavy replies.
-            context = previous_source if (source_lang == "en" and re.search(
-                r"\b(?:it|this|that|they|them|these|those|he|she|we|you)\b", text, re.I)) else ""
-            candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain,
-                                       previous_source=context)
-            # Prevent previously mentioned Latin names/identifiers leaking into
-            # the current sentence. Numeric and polarity checks are separate.
-            if context:
-                past_only = set(re.findall(r"\b[A-Z][A-Za-z0-9._-]{2,}\b", context)) - set(
-                    re.findall(r"\b[A-Z][A-Za-z0-9._-]{2,}\b", text))
-                if any(name in candidate and name not in result for name in past_only):
-                    return result
-            return _prefer_review(text, result, candidate)
-        except Exception:
-            # Optional quality work must never interrupt the primary translation.
-            return result
+        terms = getattr(self, "user_terms", {})
+        reply = polite_reply(text, previous_source)
+        if reply and not term_hints(text, terms):
+            return checked_translation(text, reply, terms)
+        result = polish_korean(text, self.translate(text, source_lang, domain=domain))
+        check = quality_check(text, result, terms)
+        if check["score"] < 100 and len(text) <= 320 and can_review():
+            try:
+                context = previous_source if re.search(
+                    r"\b(?:it|this|that|they|them|these|those|he|she|we|you|usually)\b", text, re.I) else ""
+                candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain,
+                                           previous_source=context)
+                past = set(protected_names(context)) - set(protected_names(text))
+                if not any(name in candidate and name not in result for name in past):
+                    result = choose_translation(text, result, polish_korean(text, candidate), terms)
+            except Exception:
+                pass  # Optional review must never stop the meeting.
+        return checked_translation(text, result, terms)
 
     def compare_translation_profiles(self, samples, stop_event=None):
         """Run an opt-in local A/B comparison on exactly the same source text."""
@@ -2130,6 +2271,7 @@ class HyMT2Backend:
                 results.append({
                     "source": source, "language": language, "profile": profile,
                     "translation": translated,
+                    "quality": quality_check(source, translated, getattr(self, "user_terms", {})) if language == "en" else None,
                     "seconds": round(time.monotonic() - started, 3),
                 })
         return results
@@ -2629,7 +2771,9 @@ class TimedSentenceBuffer:
             if self.words and _timed_key(word) and _timed_key(word) == _timed_key(self.words[-1]):
                 prev = self.words[-1]
                 overlap = min(prev[1], word[1]) - max(prev[0], word[0])
-                if overlap > 0 and overlap >= .5 * min(prev[1]-prev[0], word[1]-word[0]):
+                restart = (len(_timed_key(word)) >= 5 and prev[2].endswith(".")
+                           and word[2].endswith(",") and 0 <= word[0]-prev[1] <= .22)
+                if restart or (overlap > 0 and overlap >= .5 * min(prev[1]-prev[0], word[1]-word[0])):
                     if word[3] >= prev[3] or (prev[2].endswith(".") and word[2].endswith(",")):
                         self.words[-1] = word
                     continue
@@ -2647,7 +2791,8 @@ class TimedSentenceBuffer:
                     short = i == 1 and _timed_key(self.words[0]) in {"exactly", "yes", "sure", "okay"}
                     changed = (.08 <= gap < .32 and (reply or short)
                                and voice_change(audio, offset, self.words[i-1], word))
-                    if changed or gap >= .95 or (gap >= .32 and (reply or short)):
+                    continuation = short and self.words[0][2].endswith(",") and gap < .75
+                    if changed or gap >= .95 or (gap >= .32 and (reply or short) and not continuation):
                         split = i
                         break
                 terminal = self.TERMINAL.search(token)
@@ -3093,7 +3238,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                  and time.monotonic() - captured_at < 2 * interval_seconds
                                  and time.monotonic() - started < 2.0),
                         previous_source=previous_source)
-                    previous_source = (" ".join(previous_source.splitlines()[-1:]) + "\n" + text).strip()[-180:]
+                    previous_source = context_tail(previous_source, text)
                 else:
                     result = text if source_lang == "ko" else translate(text, source_lang)
                 duration = time.monotonic() - started
