@@ -91,8 +91,11 @@ class ConversationUI(unittest.TestCase):
             chat.owner=None
             chat.reset()
             chat.stage("partial","I need")
+            chat.stage("draft","필요해요")
+            self.assertIn("임시 번역  필요해요", chat.box.get("1.0","end"))
             self.assertIn("인식 중",chat.box.get("1.0","end"))
             chat.stage("partial","")
+            self.assertNotIn("필요해요",chat.box.get("1.0","end"))
             a,b=Turn("Yes."),Turn("Yes.")
             a.caption_id,b.caption_id=1,2
             chat.stage("queued",a)
@@ -102,6 +105,16 @@ class ConversationUI(unittest.TestCase):
             chat.append(a,"네.")
             self.assertEqual(chat.box.get("1.0","end").count("번역 중"),1)
             chat.append(b,"맞습니다.")
+            chat.stage("partial","I need")
+            chat.stage("draft","필요해요")
+            chat.stage("draft","")
+            chat.stage("partial","")
+            c=Turn("I need help.")
+            c.caption_id=3
+            chat.stage("queued",c)
+            self.assertIn("필요해요",chat.box.get("1.0","end"))
+            chat.append(c,"도와주세요.")
+            self.assertNotIn("필요해요",chat.box.get("1.0","end"))
             shown=chat.box.get("1.0","end")
             self.assertNotIn("번역 중",shown)
             self.assertEqual(shown.count("Yes."),2)

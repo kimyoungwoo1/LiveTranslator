@@ -618,6 +618,14 @@ def business_polish(text, result, history="", terms=None):
         result = re.sub(r"(?:일반적으로|보통) (\d+일)이 걸린다는", r"통상 대금 지급 기한이 \1이라는", result)
     if re.search(r"(?i)won['’]t become the norm",text):
         result = re.sub(r"(?:이건 |이게 )?(?:일반화되지|일반적인 상황이 되지) 않을 거예요", "앞으로 이런 일이 반복되지 않도록 하겠습니다",result)
+    if re.search(r"(?i)\bcash flow problems?\b",text):
+        result = result.replace("현재 자금 문제가 있기 때문입니다", "현재 자금 사정이 좀 어렵습니다")
+    if re.search(r"(?i)\bpay on delivery\b",text):
+        result = result.replace("중요 고객이므로 배송 시 결제됩니다", "중요한 고객의 주문인데, 물건을 받으면 바로 대금을 지급하는 고객입니다") if re.search(r"(?i)important customer",text) else result
+    if re.search(r"(?i)\bappreciate your business\b",text):
+        result = result.replace("귀하의 거래에 감사드립니다", "저희와 거래해 주셔서 감사합니다")
+    if re.search(r"(?i)\bit works both ways\b",text):
+        result = result.replace("이는 상호 이익이 되는 관계입니다", "서로에게 도움이 되는 일이죠")
     if recent_subject(history)=="메일" and re.search(r"(?i)keep an eye out for (?:it|that)",text):
         result = re.sub(r"(?:그것을 |이를 )?기다렸다가 확인하겠습니다", "메일이 오면 확인하겠습니다",result)
     if re.search(r"(?i)\bJunko\b",text):
@@ -716,6 +724,9 @@ def split_dialogue_units(text):
     text = re.sub(r"(?i)(\b(?:days?|weeks?|months?|hours?|today|tomorrow))\s+(?=I['’]m (?:not sure|afraid|sorry)\b)", r"\1.\n", text)
     text = re.sub(r"(?i)\s+(I see)[,.]?\s+(?=so (?:you|your|we)\b)", r"\n\1.\n", text)
     text = re.sub(r"(?i)(\bI need a favou?r)\s+(a favou?r)[.]?$", r"\1.\n\2?", text)
+    text = re.sub(r"(?i)(\bit works both ways)[.!]?\s+(?=thanks? again\b)", r"\1.\n", text)
+    text = re.sub(r"(?i)(?<=\S)\s+(I see)[.!]?$", r"\n\1.", text)
+    text = re.sub(r"(?i)(\bthanks? again(?:,? [a-z]+)?)\s+(?=can you\b)", r"\1.\n", text)
     # Require independent response cues on both sides of an unpunctuated turn.
     text = re.sub(r"(?i)\s+(exactly|absolutely|that's right)[,!.]?\s+(?=(?:that sounds|sounds good|great\b|thank you|hold on|let me))",
                   r"\n\1.\n", text)
@@ -3004,6 +3015,8 @@ class SpeakerEncoder:
 
 
 def introduction(text):
+    text = re.sub(r"^(?:(?:Hi|Hello) )?[A-Z][a-z]+, (?=[Ii]t['’]s [A-Z][a-z]+ (?:here|from) )", "", text)
+    text = re.sub(r"^[Ii]t['’]s ", "It's ", text)
     match = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", text)
     return (match[1] or match[2]) if match else ""
 
@@ -3153,6 +3166,9 @@ class SessionVoices:
         if name and name in self.anchors:
             self.certainty = "자기소개"
             return self.anchors[name]
+        # Do not seed a voice profile with an isolated opening greeting.
+        if not self.centers and end-start < 1 and re.fullmatch(r"(?i)(?:hello|hi|hey)[.?!,]*", text.strip()):
+            return "?"
         clip = self.segment(start, end)
         feature = None
         if self.encoder is not None:
@@ -3177,6 +3193,16 @@ class SessionVoices:
         short = end-start < .8
         best = min(distances, default=2)
         new_intro = name and self.anchors and name not in self.anchors
+        if new_intro and len(distances) == self.limit:
+            free = [i for i in range(len(distances)) if chr(65+i) not in self.anchors.values()]
+            if len(free)==1 and self.samples.get(chr(65+free[0]),0)<=1:
+                key = chr(65+free[0])
+                self.centers[free[0]] = feature
+                self.anchors[name] = key
+                self.certainty = "자기소개"
+                return key
+            if not free or chr(65+distances.index(best)) in self.anchors.values():
+                return "?"
         if (not distances or best > (.72 if neural else .56) or new_intro) and len(distances)<self.limit:
             if end-start < (.8 if neural else .48) and not name:
                 return "?"
@@ -3210,6 +3236,8 @@ class SessionVoices:
                 continue
             a = self.signature(self.segment(max(words[first][0], prev[1]-.75), prev[1]))
             b = self.signature(self.segment(nxt[0], min(words[-1][1], nxt[0]+.75)))
+            if _timed_key(prev) == "little" and _timed_key(nxt) in {"difficult","awkward","complicated","tricky"}:
+                continue
             if a and b and self.distance(a, b) > .64:
                 yield words[first:i]
                 first = i
@@ -3287,6 +3315,9 @@ class TimedSentenceBuffer:
                     changed = (.08 <= gap < .32 and (reply or short)
                                and voice_change(audio, offset, self.words[i-1], word))
                     continuation = short and self.words[0][2].endswith(",") and gap < .75
+                    if (gap < 2.5 and _timed_key(self.words[i-1]) == "little"
+                            and _timed_key(word) in {"difficult","awkward","complicated","tricky"}):
+                        continue
                     if changed or gap >= .95 or (gap >= .32 and (reply or short) and not continuation):
                         split = i
                         break
@@ -3294,6 +3325,10 @@ class TimedSentenceBuffer:
                 if token.endswith(("...", "…")) and i+1 < len(self.words) and (
                         self.words[i+1][0]-word[1] < .75 and self.words[i+1][2].strip()[:1].islower()):
                     terminal = None
+                if (i+1 < len(self.words) and _timed_key(word) == "little"
+                        and _timed_key(self.words[i+1]) in {"difficult","awkward","complicated","tricky"}
+                        and self.words[i+1][0]-word[1] < 2.5):
+                    continue
                 if terminal and not re.fullmatch(r"(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|[A-Z])\.", token, re.I):
                     if i < len(self.words) - 1 or final:
                         split = i + 1
@@ -3780,14 +3815,14 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             while not abort.is_set():
                 try:
                     text, source_lang, captured_at, asr_seconds, epoch = translation_pending.get(
-                        timeout=0.2
+                        timeout=0.08
                     )
                 except queue.Empty:
                     if recognition_done.is_set() and translation_pending.empty():
                         break
                     # Drafts never occupy the final queue. Only work on the
                     # newest snapshot while recognition and final work are caught up.
-                    if (preview is not None and pending.empty()
+                    if (preview is not None and pending.qsize() <= 1
                             and translation_pending.empty() and not stop_event.is_set()):
                         draft = preview.claim()
                         if draft is not None:
@@ -3796,7 +3831,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                 draft_result = (draft_text if draft_lang == "ko"
                                                 else translate(draft_text, draft_lang))
                                 if not abort.is_set() and not stop_event.is_set():
-                                    if not output_risk(draft_text, draft_result):
+                                    unsafe = draft_lang == "en" and set(quality_check(draft_text,draft_result)["issues"]) & {
+                                        "부정 표현", "숫자·주소·날짜", "결제 시점", "단위"}
+                                    if not unsafe and not output_risk(draft_text, draft_result):
                                         preview.publish(revision, draft_result)
                             except Exception:
                                 # A failed optional draft must not end the meeting.
@@ -3836,7 +3873,13 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     review.urgent = urgent
                     local = histories.get(who, "") if who != "?" else ""
                     history = history_for_turn(previous_source,local)
-                    result = translate_final(text, source_lang, domain, review, previous_source=history)
+                    mt_source = text
+                    # Preserve the recognizer output. Repair a likely misheard
+                    # demonstrative only before a previously introduced addressee.
+                    address = re.fullmatch(r"(?i:I'm not sure (?:if|whether) I can do) the ([A-Z][a-z]+)[.?!]?", text)
+                    if address and address[1] in names:
+                        mt_source = text[:address.start(1)-4]+"that, "+address[1]+"."
+                    result = translate_final(mt_source, source_lang, domain, review, previous_source=history)
                     previous_source = context_tail(previous_source, text)
                     histories[who] = context_tail(local, text)
                 else:
@@ -3937,16 +3980,17 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                         and words[0][0] <= timeline.committed[-1][1]+.18):
                     words = []
                 stable = timeline.accept(words, audio_start, audio_end, final=final_audio)
+                if preview is not None:
+                    preview.invalidate()
                 if emit_stage:
                     emit_stage("partial","")
                 items = assembler.add_words(stable, final=final_audio, audio=audio, offset=audio_start)
                 deliver_timed(items, captured_at, elapsed)
+                tail = _timed_text(assembler.words + timeline.pending)
                 if emit_stage:
-                    emit_stage("partial", _timed_text(assembler.words + timeline.pending))
-                # Avoid spending CPU translating unstable drafts on the new
-                # path. They are still present in the bounded audio/text buffer.
-                if preview is not None:
-                    preview.invalidate()
+                    emit_stage("partial", tail)
+                if preview is not None and tail and not (mixed and has_korean(tail)):
+                    preview.offer(tail, "en")
                 emit_status(f"시간 기반 인식 {elapsed:.1f}초 · 음성 대기 {pending.qsize()}개 · "
                             f"번역 대기 {translation_pending.qsize()}개 · "
                             f"재인식 {recognition_retries}회 · 구간 정렬 {alignment_fallbacks}회 · "
@@ -4071,11 +4115,13 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     for unit in units:
                         for turn in (split_dialogue_units(unit) if split_dialogue and assembled_language == "en" else [unit]):
                             deliver(turn, assembled_language, captured_at, asr_seconds)
+                if preview is not None:
+                    preview.invalidate()
                 if emit_stage:
                     emit_stage("partial",assembler.text)
                 if preview is not None:
                     # Snapshot only the unresolved tail, never the completed prefix.
-                    if assembler.text and assembler.language in ("en", "ja", "ko"):
+                    if assembler.text and assembler.language in ("en", "ja") and not (mixed and has_korean(assembler.text)):
                         preview.offer(assembler.text, assembler.language)
                     else:
                         preview.invalidate()
