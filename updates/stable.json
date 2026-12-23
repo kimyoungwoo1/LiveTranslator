@@ -1,15 +1,15 @@
 {
-  "version": "0.9.0",
+  "version": "0.10.0",
   "min_bootstrap": "0.6.0",
-  "notes": "화자별 대화 탭 · 로컬 음성 특징 기반 최대 8개 화자 그룹 추정 · 이름 변경과 검색, 화자별 필터, 발화 시간 및 자막·TXT 표시. 경고와 번역을 함께 표시합니다. 영어 품질 우선 모드를 권장합니다.",
+  "notes": "화자 관리에서 WeSpeaker 모델 별도 설치 및 예상 화자 수 선택. 자동 병합·재분류, 좌우 배치, 발화 더블클릭 수정 및 로컬 재번역, TXT 변경 반영. 환각 및 부정문 오류 검사 강화.",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.9.0/app_core.py",
-      "git_sha1": "48d0d959a48404588f4283770333aeee36cb4508"
+      "path": "updates/v0.10.0/app_core.py",
+      "git_sha1": "081cb8e15edb3338f9e80e000ec12b50d87f200a"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.9.0/streaming_pipeline.py",
-      "git_sha1": "770736b78b8c73c36954f325e4918915baa5c879"
+      "path": "updates/v0.10.0/streaming_pipeline.py",
+      "git_sha1": "fd07f1edb74a5804dccebbcff8ff558f51ed609b"
     }
   }
 }

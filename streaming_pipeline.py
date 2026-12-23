@@ -526,6 +526,9 @@ def term_hints(text, terms):
 
 
 def normalize_names(text, known):
+    first = introduction(text)
+    if first:
+        known.add(first.split()[0])
     # Require an introduction and a later direct address, never fuzzy-match IDs.
     for name in re.findall(r"\b(?:Hi|Hello|Dear|I'm|I am|This is|It's) ([A-Z][a-z]{3,})\b", text):
         if len(known) < 32:
@@ -2025,6 +2028,10 @@ def polish_korean(source, result):
                     {"이": "가", "을": "를", "은": "는"}[m[1]], result)
     result = re.sub(r"([가-힣]+)죠,? 맞나요\?", r"\1죠?", result)
     result = re.sub(r"(^|[.!?]\s+)당신은\s+(?=[^.!?]+[?])", r"\1", result)
+    if re.search(r"\bextension on the payment terms\b", source, re.I):
+        result = result.replace("결제 조건에 대한 연장이 필요합니다", "결제 기한을 연장해 주시면 감사하겠습니다")
+    if re.search(r"won['’]t become the norm", source, re.I):
+        result = result.replace("일반적인 상황이 되지는 않을 거라고 약속해요", "반복되지 않도록 하겠습니다")
     if re.search(r"\bpay(?:s)? on delivery\b", source, re.I):
         result = re.sub(r"선불 결제를 하십니다|선불로 결제합니다|선불로 지불합니다", "배송 시 대금을 지급합니다", result)
     if re.search(r"\bit works both ways\b", source, re.I):
@@ -2250,6 +2257,8 @@ class HyMT2Backend:
     def translate_final(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source=""):
         if source_lang != "en":
             result = self.translate(text, source_lang, domain=domain)
+            if output_risk(text,result):
+                return fallback_caption(text,output_risk(text,result))
             if (self.model_version == "Hy-MT3" and len(text) <= 180
                     and any(_review_flags(text, result)) and can_review()):
                 try:
@@ -2265,9 +2274,12 @@ class HyMT2Backend:
         reply = polite_reply(text, previous_source)
         if reply and not term_hints(text, terms):
             return checked_translation(text, reply, terms)
-        result = polish_korean(text, self.translate(text, source_lang, domain=domain))
+        result = uncertainty_fix(text, polish_korean(text, self.translate(text, source_lang, domain=domain)))
         check = quality_check(text, result, terms)
-        if check["score"] < 100 and len(text) <= 320 and can_review():
+        risk = output_risk(text, result)
+        priority = risk or set(check["issues"]) & {"부정 표현","결제 시점","숫자·주소·날짜","단위","번역 누락"}
+        if (risk or check["score"] < 100) and len(text) <= 320 and (
+                can_review() or (priority and getattr(can_review, "urgent", lambda: False)())):
             try:
                 context = previous_source if re.search(
                     r"\b(?:it|this|that|they|them|these|those|he|she|we|you|usually)\b", text, re.I) else ""
@@ -2275,9 +2287,16 @@ class HyMT2Backend:
                                            previous_source=context)
                 past = set(protected_names(context)) - set(protected_names(text))
                 if not any(name in candidate and name not in result for name in past):
-                    result = choose_translation(text, result, polish_korean(text, candidate), terms)
+                    candidate = uncertainty_fix(text, polish_korean(text, candidate))
+                    if not output_risk(text,candidate):
+                        result = candidate if risk else choose_translation(text, result, candidate, terms)
             except Exception:
                 pass  # Optional review must never stop the meeting.
+        reason = output_risk(text, result)
+        important = set(quality_check(text, result, terms)["issues"]) & {
+            "부정 표현","결제 시점","숫자·주소·날짜","단위","통상 조건","번역 누락","이름·식별자"}
+        if reason or important:
+            return fallback_caption(text, reason or ", ".join(sorted(important)))
         return checked_translation(text, result, terms)
 
     def compare_translation_profiles(self, samples, stop_event=None):
@@ -2769,17 +2788,106 @@ def voice_change(audio, offset, left, right):
     return bool(a and b and max(a, b) / min(a, b) >= 1.45)
 
 
+VOICE_URL = "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34/resolve/main/voxceleb_resnet34.onnx"
+VOICE_SHA = "9fea6516d7ad6bf0a76c7689f5a49b65d330fad6dde96c91bb4435ffbfe056a1"
+
+
+class SpeakerEncoder:
+    """WeSpeaker ResNet34 CPU inference. Input is 16 kHz mono PCM."""
+    def __init__(self, folder, progress=None):
+        path = Path(folder) / "voxceleb_resnet34.onnx"
+        if progress is not None:
+            _hym_download(VOICE_URL, path, VOICE_SHA, 32000000, progress)
+        if not path.is_file() or path.stat().st_size > 32000000 or _hym_sha256(path) != VOICE_SHA:
+            raise RuntimeError("화자 관리에서 AI 모델을 설치하세요.")
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        self.net = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        self.input = self.net.get_inputs()[0].name
+        bins = np.log1p(np.arange(257)*16000/512/700)
+        edges = np.linspace(np.log1p(20/700), np.log1p(8000/700), 82)
+        self.filters = np.maximum(0, 1 - np.abs(bins[:,None]-edges[1:-1])/(edges[1]-edges[0])).astype("float32")
+        self.window = (np.hanning(400)**.85).astype("float32")
+
+    def __call__(self, samples):
+        if samples is None or len(samples) < 5600:
+            return None
+        x = np.asarray(samples[:96000], dtype="float32") * 32768
+        frames = np.lib.stride_tricks.sliding_window_view(x,400)[::160].copy()
+        frames -= frames.mean(axis=1, keepdims=True)
+        if np.count_nonzero(np.mean(frames**2,axis=1)>1600) < 18:
+            return None
+        frames[:,1:] -= .97*frames[:,:-1]
+        frames[:,0] *= .03
+        energy = np.abs(np.fft.rfft(frames*self.window, n=512))**2
+        features = np.log(np.maximum(energy @ self.filters, 1.1921e-7)).astype("float32")
+        features -= features.mean(axis=0)
+        vector = self.net.run(None, {self.input:features[None]})[-1].reshape(-1)
+        norm = np.linalg.norm(vector)
+        return vector/norm if norm > 1e-6 and np.isfinite(norm) else None
+
+
+def introduction(text):
+    match = re.search(r"^(?:(?:Hi[,!]? |Hello[,!]? )?(?:My name is |This is |It's |I'm )([A-Z][a-z]+(?: [A-Z][a-z]+)?)(?= here| from|[.!]?$)|([A-Z][a-z]+(?: [A-Z][a-z]+)?) speaking\b)", text)
+    return (match[1] or match[2]) if match else ""
+
+
+def output_risk(source, result):
+    """Reject model boilerplate and language drift before display or history."""
+    if not result.strip():
+        return "빈 번역"
+    if len(source.split())<=2 and len(result.split())>=9:
+        return "과도한 확장"
+    if len(result) > max(42, len(source)*2.4 + 15):
+        return "길이 이상"
+    if any(token not in source for token in re.findall(r"\[[^\]\n]{1,60}\]|\{[^{}\n]{1,60}\}|<[^>\n]{1,60}>", result)):
+        return "템플릿"
+    if re.search(r"(?i)(?:as an ai|here is (?:the|your) translation|^english:|^translation:)", result):
+        return "생성 문구"
+    novel = [w for w in re.findall(r"[A-Za-z]{2,}", result) if w.lower() not in source.lower()]
+    hangul = re.findall("[가-힣]", result)
+    if (not hangul and len(re.findall(r"[a-zA-Z]+",result)) >= 3) or (
+            len(novel) >= 3 and sum(map(len, novel)) > len(hangul)):
+        return "번역 언어"
+    if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]{5,}", result) and not hangul:
+        return "번역 언어"
+    if re.search(r"(.{6,}?)\1\1", result):
+        return "반복 생성"
+    return ""
+
+
+def fallback_caption(source, reason):
+    return "⚠ 원문 확인 (" + reason + ") · " + str(source)
+
+
+def uncertainty_fix(text, result):
+    if re.search(r"\bI(?:'m| am) not sure (?:if|whether) I can\b", text, re.I):
+        result = re.sub(r"확신이 (?:서네요|섭니다|있습니다)|확실합니다", "확신이 서지 않습니다", result)
+    return result
+
+
 class SpeechTurn(str):
     """Carry sample-clock timing through the queue without changing translator APIs."""
-    def __new__(cls, text, speaker, start, end):
+    def __new__(cls, text, speaker, start, end, confidence="미확인"):
         item = super().__new__(cls, text)
+        item.confidence = confidence
         item.speaker, item.start, item.end = speaker, start, end
         return item
 
 
 class SessionVoices:
     """Online acoustic clustering. No cross-session voice data or identity matching."""
-    def __init__(self):
+    def __init__(self, limit=8, encoder=None, report=lambda msg: None):
+        self.limit, self.encoder, self.report = max(1,min(8,int(limit))), encoder, report
+        self.anchors = {}
+        self.samples = {}
+        self.unresolved = {}
+        self.votes = {}
+        self.merges = {}
+
+        self.certainty = "미확인"
         self.centers = []
         self.audio = None
         self.start = 0
@@ -2831,22 +2939,92 @@ class SessionVoices:
     def distance(a, b):
         return abs(a[0]-b[0]) + .075 * np.mean(abs(a[1]-b[1]))
 
-    def assign(self, start, end):
-        feature = self.signature(self.segment(start, end))
+    def assign(self, start, end, text=""):
+        self.last_vector = None
+        key = self.classify(start,end,text)
+        if self.encoder and self.last_vector is not None:
+            if key == "?":
+                self.unresolved[(start,end)] = self.last_vector
+                if len(self.unresolved)>512:
+                    self.unresolved.pop(next(iter(self.unresolved)))
+            else:
+                self.samples[key] = self.samples.get(key,0)+1
+                # Merge only after several independent, close centroid matches.
+                for other in range(len(self.centers)):
+                    label = chr(65+other)
+                    if label==key or min(self.samples.get(label,0),self.samples[key])<3:
+                        continue
+                    a,b = sorted((key,label))
+                    if a in self.anchors.values() and b in self.anchors.values():
+                        continue
+                    sim = float(self.centers[ord(key)-65] @ self.centers[other])
+                    pair = (a,b)
+                    self.votes[pair] = self.votes.get(pair,0)+1 if sim>.78 else 0
+                    if self.votes[pair]>=3:
+                        self.merges[b]=a
+        return key
+
+    def reconciliation(self):
+        updates = {}
+        if self.encoder and self.centers:
+            for span,vector in self.unresolved.items():
+                scores = sorted(((float(c @ vector),chr(65+i)) for i,c in enumerate(self.centers)),reverse=True)
+                if scores[0][0]>.55 and (len(scores)==1 or scores[0][0]-scores[1][0]>.13):
+                    updates[span]=scores[0][1]
+        return self.merges,updates
+
+    def classify(self, start, end, text=""):
+        self.certainty = "미확인"
+        name = introduction(text)
+        if name and name in self.anchors:
+            self.certainty = "자기소개"
+            return self.anchors[name]
+        clip = self.segment(start, end)
+        feature = None
+        if self.encoder is not None:
+            try:
+                feature = self.encoder(clip)
+            except Exception as exc:
+                self.encoder = None
+                self.centers.clear()
+                self.anchors.clear()
+                self.merges.clear()
+                self.unresolved.clear()
+                self.report(f"화자 AI 오류 · 기본 추정 사용 ({type(exc).__name__})")
+        if self.encoder is None:
+            feature = self.signature(clip)
         if feature is None:
             return "?"
-        scores = [self.distance(feature, v) for v in self.centers]
-        if not scores or min(scores) > .56:
-            if len(scores) >= 8 or end-start < .48:
+        neural = self.encoder is not None
+        if neural:
+            self.last_vector = feature
+        distances = [float(1 - feature @ v) if neural else self.distance(feature,v)
+                     for v in self.centers]
+        short = end-start < .8
+        best = min(distances, default=2)
+        new_intro = name and self.anchors and name not in self.anchors
+        if (not distances or best > (.72 if neural else .56) or new_intro) and len(distances)<self.limit:
+            if end-start < (.8 if neural else .48) and not name:
                 return "?"
             self.centers.append(feature)
-            return chr(64+len(self.centers))
-        k = scores.index(min(scores))
-        if scores[k] > .45 or (len(scores) > 1 and sorted(scores)[1]-scores[k] < .055):
-            return "?"
-        if end-start > .7 and scores[k] < .33:
-            self.centers[k] = tuple(.84*x+.16*y for x,y in zip(self.centers[k], feature))
-        return chr(65+k)
+            key = chr(64+len(self.centers))
+            self.certainty = "신규"
+        else:
+            if best > (.84 if neural else .62) or (len(distances)>1 and sorted(distances)[1]-best < (.06 if short else .035)):
+                return "?"
+            k = distances.index(best)
+            key = chr(65+k)
+            self.certainty = "높음" if best < (.50 if neural else .28) and not short else "보통" if not short else "낮음"
+            if not short and best < (.62 if neural else .33):
+                if neural:
+                    vector = .8*self.centers[k]+.2*feature
+                    self.centers[k] = vector/max(1e-6,np.linalg.norm(vector))
+                else:
+                    self.centers[k] = tuple(.84*x+.16*y for x,y in zip(self.centers[k],feature))
+        if name:
+            self.anchors[name] = key
+            self.certainty = "자기소개"
+        return key
 
     def split(self, words):
         # Check word boundaries with enough speech on both sides. A pause
@@ -2880,7 +3058,7 @@ def dialogue_turns(text, words, voices, split_text):
             pos = stop
             if span:
                 begin, end = span[0][0], span[-1][1]
-                yield SpeechTurn(part, voices.assign(begin, end), begin, end)
+                yield SpeechTurn(part, voices.assign(begin, end, part), begin, end, voices.certainty)
             else:
                 yield part
 
@@ -2910,6 +3088,10 @@ class TimedSentenceBuffer:
             if self.words and _timed_key(word) and _timed_key(word) == _timed_key(self.words[-1]):
                 prev = self.words[-1]
                 overlap = min(prev[1], word[1]) - max(prev[0], word[0])
+                if (word[0]-prev[1] <= .16 and _timed_key(word) in {"yes","no","okay","right"}
+                        and prev[2].endswith(".") and word[2].endswith(",") and prev[3] < .8):
+                    self.words[-1] = word
+                    continue
                 restart = (len(_timed_key(word)) >= 5 and prev[2].endswith(".")
                            and word[2].endswith(",") and 0 <= word[0]-prev[1] <= .22)
                 if restart or (overlap > 0 and overlap >= .5 * min(prev[1]-prev[0], word[1]-word[0])):
@@ -2935,6 +3117,9 @@ class TimedSentenceBuffer:
                         split = i
                         break
                 terminal = self.TERMINAL.search(token)
+                if token.endswith(("...", "…")) and i+1 < len(self.words) and (
+                        self.words[i+1][0]-word[1] < .75 and self.words[i+1][2].strip()[:1].islower()):
+                    terminal = None
                 if terminal and not re.fullmatch(r"(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|[A-Z])\.", token, re.I):
                     if i < len(self.words) - 1 or final:
                         split = i + 1
@@ -2960,6 +3145,18 @@ class TimedSentenceBuffer:
         return results
 
 
+def clean_decode(words, audio, offset):
+    kept = []
+    for word in words:
+        left = max(0, round((word[0]-offset)*16000)-320)
+        right = max(0, round((word[1]-offset)*16000)+320)
+        pcm = audio[left:right]
+        if word[3] < .55 and len(pcm) and hasattr(pcm, "dtype") and float(np.mean(pcm**2)) < 2.5e-7:
+            continue
+        kept.append(word)
+    return kept
+
+
 def decode_timed_window(model, audio, offset, *, beam=5, retry_allowed=lambda: False):
     """Decode the same audio again only if low confidence and spare capacity."""
     started = time.monotonic()
@@ -2970,7 +3167,8 @@ def decode_timed_window(model, audio, offset, *, beam=5, retry_allowed=lambda: F
             initial_prompt=None, without_timestamps=False, word_timestamps=True,
             condition_on_previous_text=False, vad_filter=False,
         )
-        return timed_words(list(segments), offset, duration)
+        words, approx = timed_words(list(segments), offset, duration)
+        return clean_decode(words, audio, offset), approx
     words, approximate = decode(beam)
     retried = False
     if (len(words) >= 2 and _timed_confidence(words) < 0.55
@@ -3178,7 +3376,7 @@ class PendingPreview:
 
 def run_stream(selected, interval_seconds, language, model, translate, emit_status,
                emit_original, emit_result, stop_event, quality_mode=False, emit_audio_level=None,
-               emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False):
+               emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False, speaker_engine=None):
     pending = queue.Queue(maxsize=6 if quality_mode else 4)
     # Text translation must not stop Whisper from recognizing the next audio block.
     translation_pending = queue.Queue(maxsize=40)
@@ -3202,7 +3400,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
     supports_hotwords = _supports_hotwords(model)
     preview = PendingPreview(emit_preview) if emit_preview is not None and assembler else None
     context_epoch = 0
-    voices = SessionVoices()
+    voices = speaker_engine or SessionVoices()
     block_turn = None
 
     def queue_audio(block, rate, cut_mid_speech, audio_end, new_start, final=False):
@@ -3334,7 +3532,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                         address = re.match(r"^([A-Z][a-z]{3,}), (I .+)", turn)
                         if address and address[1] in names and last_turn.rstrip(".!").endswith(", "+address[1]):
                             turn = address[2]
-                    turn = SpeechTurn(turn, raw.speaker, raw.start, raw.end)
+                    turn = SpeechTurn(turn, raw.speaker, raw.start, raw.end, raw.confidence)
                     last_turn = turn
                 emit_original(turn)
                 deliver(turn, lang, captured_at, asr_seconds)
@@ -3343,6 +3541,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
         previous_domain = ""
         previous_source = ""
         previous_key = None
+        histories = {}
         domain_age = 0
         try:
             while not abort.is_set():
@@ -3364,7 +3563,8 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                                 draft_result = (draft_text if draft_lang == "ko"
                                                 else translate(draft_text, draft_lang))
                                 if not abort.is_set() and not stop_event.is_set():
-                                    preview.publish(revision, draft_result)
+                                    if not output_risk(draft_text, draft_result):
+                                        preview.publish(revision, draft_result)
                             except Exception:
                                 # A failed optional draft must not end the meeting.
                                 pass
@@ -3374,6 +3574,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     key = (epoch, source_lang)
                     if key != previous_key:
                         previous_domain, domain_age = "", 0
+                        histories.clear()
                         previous_source = ""
                     domain = _dialogue_domain(text) if source_lang == "en" else ""
                     if domain:
@@ -3385,18 +3586,30 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                         domain_age += 1
                     domain = previous_domain if domain_age <= 2 else ""
                     previous_key = key
-                    result = translate_final(text, source_lang, domain,
-                        lambda: (not abort.is_set() and not stop_event.is_set()
-                                 and pending.empty() and translation_pending.empty()
-                                 and time.monotonic() - captured_at < 2 * interval_seconds
-                                 and time.monotonic() - started < 2.0),
-                        previous_source=previous_source)
+                    who = getattr(text, "speaker", "?")
+                    def urgent():
+                        return (not abort.is_set() and not stop_event.is_set()
+                                and pending.qsize() <= 1 and translation_pending.qsize() <= 2
+                                and time.monotonic() - started < 4)
+                    def review():
+                        return (urgent() and pending.empty() and translation_pending.empty()
+                                and time.monotonic() - captured_at < 2 * interval_seconds
+                                and time.monotonic() - started < 2)
+                    review.urgent = urgent
+                    local = histories.get(who, "") if who != "?" else ""
+                    history = context_tail(local, previous_source.splitlines()[-1]) if previous_source and not local.endswith(previous_source.splitlines()[-1]) else local or previous_source
+                    result = translate_final(text, source_lang, domain, review, previous_source=history)
                     previous_source = context_tail(previous_source, text)
+                    histories[who] = context_tail(local, text)
                 else:
                     result = text if source_lang == "ko" else translate(text, source_lang)
                 duration = time.monotonic() - started
                 if abort.is_set():
                     break
+                if source_lang != "ko" and not result.startswith("⚠"):
+                    risk = output_risk(text, result)
+                    if risk:
+                        result = fallback_caption(text, risk)
                 emit_result(text, result)
                 lag = time.monotonic() - captured_at
                 overload = " · 처리 지연" if lag > 2.5 * interval_seconds else ""
@@ -3481,6 +3694,10 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 if abort.is_set():
                     break
                 elapsed = time.monotonic() - before
+                if (final_audio and len(words)==1 and timeline.committed and words[0][3] < .55
+                        and _timed_key(words[0]) == _timed_key(timeline.committed[-1])
+                        and words[0][0] <= timeline.committed[-1][1]+.18):
+                    words = []
                 stable = timeline.accept(words, audio_start, audio_end, final=final_audio)
                 items = assembler.add_words(stable, final=final_audio, audio=audio, offset=audio_start)
                 deliver_timed(items, captured_at, elapsed)
@@ -3581,7 +3798,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 emit_status("중복 인식된 구간을 제거했습니다 · 음성 수집은 계속됩니다.")
                 continue
             voices.feed(audio, audio_end-len(audio)/16000)
-            block_turn = (voices.assign(new_start, audio_end), new_start, audio_end)
+            block_turn = (voices.assign(new_start, audio_end, original), new_start, audio_end, voices.certainty)
             emit_original(original)
             if assembler:
                 ready = assembler.add(original, source_lang, time.monotonic(),

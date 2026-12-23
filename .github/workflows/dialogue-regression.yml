@@ -23,6 +23,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install numpy scipy faster-whisper pyarrow huggingface_hub
+      - run: python -m pip install numpy scipy onnxruntime faster-whisper pyarrow huggingface_hub
       - run: python -m unittest -v test_dialogue_quality
       - run: python benchmarks/public_audio_replay.py

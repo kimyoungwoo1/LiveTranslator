@@ -182,3 +182,39 @@ class SpeakerTests(unittest.TestCase):
         self.assertIn("거래", sp.polite_reply("And we appreciate your business Andrea."))
         self.assertIn("배송 시", sp.polish_korean("They pay on delivery.", "선불 결제를 하십니다."))
         self.assertIn("30일", sp.checked_translation("60 days", "30일", {}))
+
+class QualityTen(unittest.TestCase):
+    def test_unsafe(self):
+        for result in ["영어: I would like to offer you a position as [position] at our company.",
+                       "[salary]", "This is a short sentence.", "안녕하세요 "*15]:
+            self.assertTrue(sp.output_risk("English.", result))
+        self.assertFalse(sp.output_risk("Use ZPA.", "ZPA를 사용하세요."))
+
+    def test_retry(self):
+        b = sp.HyMT2Backend.__new__(sp.HyMT2Backend)
+        b.model_version = "Hy-MT3"
+        b.translate = Mock(side_effect=["[salary]", "영어입니다."])
+        self.assertEqual(b.translate_final("English.", "en", can_review=lambda:True), "영어입니다.")
+        b.translate = Mock(return_value="안드레아, 할 수 있을지 확신이 서네요.")
+        self.assertIn("서지 않습니다",b.translate_final("I'm not sure if I can do that Andrea.", "en"))
+        b.translate = Mock(return_value="설치하세요.")
+        self.assertTrue(b.translate_final("Do not install.", "en").endswith("Do not install."))
+
+    def test_anchors_limit_and_merge(self):
+        enc=Mock(return_value=np.array([1.,0.]))
+        v=sp.SessionVoices(2,enc)
+        self.assertEqual(v.assign(0,1,"Junko Mori speaking."),"A")
+        enc.return_value=np.array([0.,1.])
+        self.assertEqual(v.assign(2,3,"It's Andrea here."),"B")
+        self.assertEqual(v.assign(4,5,"Junko Mori speaking."),"A")
+        self.assertEqual(v.assign(5,6,"Next."),"B")
+        self.assertEqual(len(v.centers),2)
+        self.assertEqual(sp.normalize_names("Thanks again, Junco.",{"Junko"}),"Thanks again, Junko.")
+        v.unresolved[(1,2)]=np.array([0.,1.])
+        self.assertEqual(v.reconciliation()[1][(1,2)],"B")
+
+    def test_silence_and_join(self):
+        self.assertFalse(sp.clean_decode([(0,.3,"You",.3)],np.zeros(5000),0))
+        b=sp.TimedSentenceBuffer(5)
+        self.assertEqual(len(b.add_words([(0,.3,"little...",.8),(.35,.9,"difficult.",.9)],final=True)),1)
+        self.assertEqual(b.add_words([(0,.3,"Yes.",.6),(.32,.5,"Yes,",.9),(.6,.9,"fine.",.9)],final=True),[("Yes, fine.","en")])
