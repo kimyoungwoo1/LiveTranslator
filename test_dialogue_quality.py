@@ -81,3 +81,53 @@ class Dialogue(unittest.TestCase):
             signal = np.concatenate([tone, np.zeros(1600), tail])
             b = sp.TimedSentenceBuffer(4)
             self.assertEqual(len(b.add_words(words, final=True, audio=signal)), count)
+
+    def test_names_and_addresses(self):
+        known = {"Junko"}
+        for text in ["That's great Junco, thanks.", "Thanks again Junco, can you help?"]:
+            self.assertIn("Junko,", sp.normalize_names(text, known))
+        self.assertIn("이름·식별자", sp.quality_check("Hold on Andrea, please.", "알레산드라, 잠시만요.")["issues"])
+        self.assertEqual(sp.quality_check("Hold on Andrea, please.", "안드레아, 잠시만요.")["score"], 100)
+
+    def test_integrity(self):
+        for source, wrong in [
+            ("Use 10.1.2.3:443.", "10.1.2.4:443을 사용하세요."),
+            ("Wait 30 days.", "30시간 기다리세요."),
+            ("On 2026-12-24", "2026-12-25에"),
+            ("Do not enable ZPA.", "ZPA를 활성화하세요."),
+            ("Keep 30% of 60 GB.", "60 GB의 40%를 유지하세요."),
+        ]:
+            with self.subTest(source=source):
+                self.assertTrue(sp.checked_translation(source, wrong, {}).startswith("⚠"))
+        self.assertEqual(sp.quality_check("Wait 30 days.", "30일 기다리세요.")["score"], 100)
+
+    def test_polite(self):
+        self.assertEqual(sp.polish_korean("", "확실하지 않아."), "확실하지 않습니다.")
+        self.assertEqual(sp.polish_korean("", "자금 사정이 어려움이 해결됩니다."), "자금 문제가 해결됩니다.")
+        self.assertEqual(sp.polish_korean("", "당신은 받으셨죠, 맞나요?"), "받으셨죠?")
+        self.assertEqual(sp.polish_korean("extend the payment terms", "결제 조건을 연장합니다."), "결제 기한을 연장합니다.")
+
+    def test_pause_and_restart(self):
+        b = sp.TimedSentenceBuffer(4)
+        self.assertEqual(b.add_words([(0,.2,"Yes,",.9),(.65,.9,"fine.",.9)], final=True),
+                         [("Yes, fine.", "en")])
+        self.assertEqual(b.add_words([(0,.4,"difficult.",.9),(.5,.9,"Difficult,",.8),(1,1.2,"but",.8)], final=True),
+                         [("Difficult, but","en")])
+
+    def test_review_recovery(self):
+        b = sp.HyMT2Backend.__new__(sp.HyMT2Backend)
+        b.model_version = "Hy-MT3"
+        b.translate = Mock(side_effect=["30시간 기다리세요.", "30일 기다리세요."])
+        self.assertEqual(b.translate_final("Wait 30 days.", "en", can_review=lambda: True), "30일 기다리세요.")
+        self.assertEqual(b.translate.call_count, 2)
+        b.translate = Mock(return_value="3일 기다리세요.")
+        self.assertIn("원문 확인", b.translate_final("Wait 30 days.", "en"))
+        self.assertEqual(b.translate.call_count, 1)
+
+    def test_modes_and_history(self):
+        history = ""
+        for i in range(8):
+            history = sp.context_tail(history, str(i))
+        self.assertEqual(history.splitlines(), list("34567"))
+        self.assertEqual(len({sp.meeting_prompt("Test", mode, {}) for mode in sp.MODES}), 3)
+        self.assertNotIn("자금 사정이 어려움", sp._build_hym3_prompt("cash flow problems", "en"))
