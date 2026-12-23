@@ -137,6 +137,7 @@ class ConversationUI(unittest.TestCase):
             chat.append(Turn("This recording is from the British Council."),"안내입니다.")
             self.assertEqual(chat.rows[-1][0],"N")
             self.assertIn("내레이션",chat.box.get("1.0","end"))
+            real_consume = app.App.consume
             with patch.object(app.App, "refresh"), patch.object(app.App, "consume"), patch.object(app.App, "load_settings", return_value={}):
                 dashboard = app.App(root)
                 root.deiconify()
@@ -160,3 +161,22 @@ class ConversationUI(unittest.TestCase):
                 dashboard.setup_toggle_btn.invoke()
                 root.update()
                 self.assertEqual(dashboard.settings_tabs.index("current"), 2)
+
+                dashboard.running = True
+                dashboard.session_refine = True
+                dashboard.session_engine = "hymt"
+                dashboard.session_record_path = None
+                dashboard.events.put(("error", "오디오 캡처 오류: disconnected"))
+                dashboard.events.put(("ended","test"))
+                with patch.object(dashboard,"start_refinement") as refine, patch.object(dashboard,"_start_ai_summary") as summary:
+                    real_consume(dashboard)
+                    refine.assert_not_called()
+                    summary.assert_not_called()
+                    self.assertIn("disconnected",dashboard.status.get())
+                    dashboard.session_failure = ""
+                    self.assertTrue(dashboard.end_problem("test"))
+                    dashboard.user_stopped = True
+                    dashboard.conversation.queued[9] = c
+                    self.assertTrue(dashboard.end_problem("test"))
+                    dashboard.conversation.queued.clear()
+                    self.assertFalse(dashboard.end_problem("test"))

@@ -1,15 +1,15 @@
 {
-  "version": "0.13.0",
+  "version": "0.13.1",
   "min_bootstrap": "0.6.0",
-  "notes": "음성 재인식, 업무·기술 번역과 전체 대화 문맥 교정, 화자 추정 및 내레이션 구분, 한국어 중심 보기(Ctrl+O), 신뢰도 선택 표시와 임시 자막 개선",
+  "notes": "문장 번역 오류 시 녹음 유지, 문맥 요청 실패 시 기본 번역 재시도, 비정상 종료 시 자동 최종 번역 차단 및 오류 표시",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.13.0/app_core.py",
-      "git_sha1": "97856f63e38a963db0aa8ab7d5c75c77ec404089"
+      "path": "updates/v0.13.1/app_core.py",
+      "git_sha1": "a4d60591a745aafff1c321bde9cf5875fb5d5134"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.13.0/streaming_pipeline.py",
-      "git_sha1": "7ee7a2d1759b826fbc5693e7ed138278552cc064"
+      "path": "updates/v0.13.1/streaming_pipeline.py",
+      "git_sha1": "b5a9bd2423f459420039bd508a979f763ec8ec7f"
     }
   }
 }

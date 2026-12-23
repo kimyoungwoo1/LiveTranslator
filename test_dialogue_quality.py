@@ -268,6 +268,43 @@ class KoreanPassthrough(unittest.TestCase):
                 self.assertEqual(events,[("Please check.","번역"),("ZPA가 연결됩니다.","ZPA가 연결됩니다."),("Thanks.","번역")])
                 self.assertEqual([call.args[0] for call in (final if timed else basic).call_args_list],["Please check.","Thanks."])
 
+    def test_live_queue_with_timeout(self):
+        from types import SimpleNamespace as Obj
+        import threading
+        for timed in (True,False):
+            with self.subTest(timed=timed):
+                stop=threading.Event()
+                languages=[]
+                turns=iter(["Please check.", "ZPA가 연결됩니다.", "Thanks."])
+                class Decoder:
+                    def transcribe(self, audio, language, word_timestamps=False, **kw):
+                        languages.append(language)
+                        txt=next(turns)
+                        word=Obj(word=txt, start=.05, end=.7, probability=.95)
+                        return [Obj(text=txt,words=[word])],Obj(language="ko" if "연결" in txt else "en")
+                stream=Mock()
+                signals=iter([np.ones(12800,dtype='float32')*.05,np.zeros(8000,dtype='float32')]*3)
+                def read(*args,**kw):
+                    sig=next(signals)
+                    if stream.read.call_count==6:
+                        stop.set()
+                    return sig
+                stream.read.side_effect=read
+                final=Mock(side_effect=[TimeoutError("slow"),"번역"])
+                basic=Mock(side_effect=[TimeoutError("slow"),"번역"])
+                events=[]
+                errors=[]
+                with patch.object(sp,"pyaudio",Mock()),patch.object(sp,"resolve_capture_device",return_value={"name":"test"}), \
+                     patch.object(sp,"open_capture_stream",return_value=(stream,16000,1,1600,0)), \
+                     patch.object(sp,"audio_to_mono",side_effect=lambda x,*a:x):
+                    sp.run_stream(None,5,"en",Decoder(),basic,lambda _:None,lambda _:None,
+                                  lambda x,y:events.append((x,y)),stop,quality_mode=timed,quality_priority=timed,
+                                  korean_passthrough=True,translate_final=final if timed else None,emit_error=errors.append)
+                self.assertEqual(errors,[])
+                self.assertEqual(languages,[None,None,None])
+                self.assertEqual(events,[("Please check.","⚠ 원문 확인 (번역 실패 / TimeoutError) · Please check."),("ZPA가 연결됩니다.","ZPA가 연결됩니다."),("Thanks.","번역")])
+                self.assertEqual([call.args[0] for call in (final if timed else basic).call_args_list],["Please check.","Thanks."])
+
 class MeetingQuality(unittest.TestCase):
     def test_referents(self):
         history = sp.history_for_turn("I'll email you the order.\nThanks.","Sure.\nThanks.")
@@ -354,3 +391,14 @@ class Session13(unittest.TestCase):
         with patch.object(sp,"recognize_window",return_value=([],None)), patch.object(sp,"timed_words",side_effect=[(words,False),(good,False)]), patch.object(sp,"clean_decode",side_effect=lambda w,*a:w):
             result=sp.decode_timed_window(None,np.ones(16000),0,retry_allowed=lambda:True)
         self.assertEqual(result,(good,False,True))
+
+class Recovery131(unittest.TestCase):
+    def test_review_timeout(self):
+        backend=sp.HyMT2Backend.__new__(sp.HyMT2Backend)
+        backend.model_version="Hy-MT3"
+        backend.translate=Mock(side_effect=[TimeoutError(), "주문이 도착했습니다."])
+        result=backend.translate_final("The order arrived.", "en",previous_source="What happened?")
+        self.assertEqual(result,"주문이 도착했습니다.")
+        self.assertEqual(backend.translate.call_count,2)
+        self.assertIn("확신이 서지",backend.translate_final("I'm not sure if I can do that, Andrea.","en"))
+        self.assertEqual(sp.introduction("Hi - Junco, it's Andrea here from Red Band."),"Andrea")
