@@ -79,6 +79,26 @@ def with_context(history, speaker, text, korean):
             f"of the source text.\n\n[Source Text]\n{text}")
 
 
+SHORT_STYLE = "polite spoken Korean (존댓말, -습니다/-세요), natural, no 당신"
+
+
+def style_only(text):
+    """The model card's own style template, nothing else."""
+    return ("Please translate the following text into Korean. Note that the translation style must strictly "
+            f"conform to [{SHORT_STYLE}]:\n\n{text}")
+
+
+def style_context(history, speaker, text):
+    """The model card's background template with only the last three turns."""
+    lines = [f"{who}: {source}" for who, source, _ in history[-3:]]
+    if not lines:
+        return style_only(text)
+    return ("[Background Information]\n" + "\n".join(lines) + f"\n(next speaker: {speaker})\n\n"
+            "Please translate the following text into Korean, taking the provided background information into "
+            f"consideration. Note that the translation style must strictly conform to [{SHORT_STYLE}].\n\n"
+            f"[Source Text]\n{text}")
+
+
 def whole(turns):
     body = "\n".join(f"{i}. {who}: {text}" for i, (who, text) in enumerate(turns, 1))
     return (f"[Background Information]\n{SCENE} Style: {STYLE}.\n\nPlease translate the following text into Korean, "
@@ -156,19 +176,11 @@ def main():
             return result
 
         for name, turns in DIALOGUES.items():
-            if backend:
-                previous = ""
-                for who, text in turns:
-                    record("app", name, who, text, lambda: backend.translate_final(text, "en", previous_source=previous))
-                    previous = app.context_tail(previous, text)
+            history = []
             for who, text in turns:
-                record("minimal", name, who, text, lambda: ask(minimal(text)))
-            for variant, korean in (("ctx_en", False), ("ctx_en_ko", True)):
-                history = []
-                for who, text in turns:
-                    prompt = with_context(history, who, text, korean)
-                    history.append((who, text, record(variant, name, who, text, lambda: ask(prompt))))
-            record("whole", name, "*", f"{len(turns)} turns", lambda: ask(whole(turns), 1200))
+                record("style", name, who, text, lambda: ask(style_only(text)))
+                prompt = style_context(history, who, text)
+                history.append((who, text, record("style_ctx", name, who, text, lambda: ask(prompt))))
         out["server_memory_mb"] = round(psutil.Process(server.pid).memory_info().rss / 1048576)
         for variant in dict.fromkeys(r["variant"] for r in out["rows"]):
             times = [r["seconds"] for r in out["rows"] if r["variant"] == variant]
