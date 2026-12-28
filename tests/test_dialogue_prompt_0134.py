@@ -66,6 +66,13 @@ class DialoguePrompt(unittest.TestCase):
         for same in ("감사합니다.", "그것은 문제입니다.", "이야기합니다.", "연락할게요.", "이름을 적자.", "문제가 있어서요.", "회의 참석자."):
             self.assertEqual(polite(same), same)
 
+    def test_the_same_person_is_always_addressed_the_same_way(self):
+        polish = self.p.business_polish
+        self.assertEqual(polish("That's great, Junko.", "정말 좋네요, 준코."), "정말 좋네요, 준코님.")
+        self.assertEqual(polish("Hi Junko. How are you?", "안녕하세요, 준코님. 어떻게 지내세요?"),
+                         "안녕하세요, 준코님. 어떻게 지내세요?")
+        self.assertEqual(polish("It's Andrea.", "안드레아입니다."), "안드레아입니다.")
+
     def test_shared_units_and_korean_day_words(self):
         issues = lambda a, b: self.p.quality_check(a, b)["issues"]
         source = "Two days, maybe three if the tests give us trouble."

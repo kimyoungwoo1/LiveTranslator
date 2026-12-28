@@ -715,6 +715,10 @@ def business_polish(text, result, history="", terms=None):
         result = result.replace("도와주신 점 감사합니다","도와주셔서 감사합니다")
     result = re.sub(r"(저희가|제가|저희는|저는) \1 ",r"\1 ",result)
     result = result.replace("저희도 저희와 거래해", "저희도 거래해")
+    # The model addressed the same person as '준코님' in one line and '준코' in the next.
+    for name, korean in name_renderings(text, terms or {}).items():
+        if name != korean and re.search(r"(?i:\b(?:hi|hello|thanks|great)|,) " + re.escape(name) + r"\b|^" + re.escape(name) + ",", text):
+            result = re.sub(r"(?<![가-힣])" + re.escape(korean) + r"(?=[,.!?]|$)", korean + "님", result)
     return result.replace("저희는 저희가 ", "저희가 ")
 
 

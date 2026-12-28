@@ -1,15 +1,15 @@
 {
-  "version": "0.13.3",
+  "version": "0.13.4",
   "min_bootstrap": "0.6.0",
-  "notes": "이름 철자 오인식 보정, 무음에서 생기는 You 제거, 인사말 번역 수정, 붙은 대화 분리, but 문장 나눠 번역",
+  "notes": "번역 요청을 짧게 정리하고 앞 대화 전달, 말 중간 멈춤에서 문장 유지, 말투와 호칭 통일",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.13.3/app_core.py",
-      "git_sha1": "f1f067d6d9260b8b70eb46b56965c5a163333b26"
+      "path": "updates/v0.13.4/app_core.py",
+      "git_sha1": "15d7a9013db19af48eb28ef529d4e5fce9f64713"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.13.3/streaming_pipeline.py",
-      "git_sha1": "3427d0feb700c28bae617380e7b362eca7689f65"
+      "path": "updates/v0.13.4/streaming_pipeline.py",
+      "git_sha1": "2dced19dd5ffff482accf1db5f6ccb5a8a93357e"
     }
   }
 }
