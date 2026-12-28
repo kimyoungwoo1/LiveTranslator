@@ -2219,7 +2219,7 @@ class App:
                 try:
                     backend.start(threading.Event(), lambda msg: self.events.put(("status", msg)))
                     for result in backend.compare_translation_profiles([(source, lang)]):
-                        label = {"legacy": "기존", "previous": "v0.6.74", "basic": "기본", "style": "개선"}.get(result["profile"], result["profile"])
+                        label = {"legacy": "기존", "previous": "v0.6.74", "basic": "기본", "style": "v0.13.3", "dialogue": "현재"}.get(result["profile"], result["profile"])
                         if result.get("quality"):
                             check = result["quality"]
                             label += f" · 규칙 점수 {check['score']}/100 " + ", ".join(check["issues"])
