@@ -1,15 +1,15 @@
 {
-  "version": "0.13.2",
+  "version": "0.13.3",
   "min_bootstrap": "0.6.0",
-  "notes": "올바른 번역이 원문으로 바뀌던 검사 규칙 수정, 일부 누락 시에도 최종 번역과 요약 실행, 소리가 멈춰도 마지막 말 처리, 종료 시 번역 서버 정리, 화면 오류 후 자막 유지",
+  "notes": "이름 철자 오인식 보정, 무음에서 생기는 You 제거, 인사말 번역 수정, 붙은 대화 분리, but 문장 나눠 번역",
   "files": {
     "app_core.py": {
-      "path": "updates/v0.13.2/app_core.py",
+      "path": "updates/v0.13.3/app_core.py",
       "git_sha1": "f1f067d6d9260b8b70eb46b56965c5a163333b26"
     },
     "streaming_pipeline.py": {
-      "path": "updates/v0.13.2/streaming_pipeline.py",
-      "git_sha1": "5595fa2360ab270863e82597e543cc1321c09899"
+      "path": "updates/v0.13.3/streaming_pipeline.py",
+      "git_sha1": "3427d0feb700c28bae617380e7b362eca7689f65"
     }
   }
 }
