@@ -6,6 +6,7 @@ import re
 from decimal import Decimal, InvalidOperation
 import subprocess
 import sys
+import traceback
 import ctypes
 from ctypes import wintypes
 from html import unescape
@@ -683,6 +684,7 @@ class App:
         self.events = queue.Queue()
         self.user_stopped = False
         self.session_failure = ""
+        self.session_notice = ""
         self.stop_signal = threading.Event()
         self.worker = None
         self._cached_model = None
@@ -1571,7 +1573,10 @@ class App:
         win.geometry("760x560")
         self.final_state = tk.StringVar(value=self.final_status)
         ttk.Label(win,textvariable=self.final_state,wraplength=700,padding=10).pack(fill="x")
-        ttk.Button(win,text="재번역 중지",command=self.final_cancel.set).pack(side="bottom",pady=6)
+        row = ttk.Frame(win)
+        row.pack(side="bottom",pady=6)
+        ttk.Button(row,text="최종 번역 다시 실행",command=self.rerun_final).pack(side="left",padx=4)
+        ttk.Button(row,text="재번역 중지",command=lambda:self.final_cancel.set()).pack(side="left",padx=4)
         self.final_view = tk.Text(win,wrap="word",font=("Malgun Gothic",12),padx=18,pady=14)
         bar = ttk.Scrollbar(win,orient="vertical",command=self.final_view.yview)
         bar.pack(side="right",fill="y")
@@ -1592,8 +1597,21 @@ class App:
                 self.final_view.configure(state="disabled")
                 self.final_view.see("end")
 
-    def start_refinement(self):
-        if not (getattr(self,"session_refine",False) and self.session_engine=="hymt"
+    def rerun_final(self):
+        """Let the user refine and summarize a session that ended with a problem."""
+        if (self.running or self.summary_running or self._translation_compare_busy
+                or self._hym_install_busy):
+            messagebox.showinfo("최종 번역","진행 중인 작업이 끝난 뒤 다시 시도하세요.",parent=self.final_window)
+            return
+        self.final_lines.clear()
+        self.final_view.configure(state="normal")
+        self.final_view.delete("1.0","end")
+        self.final_view.configure(state="disabled")
+        if not self.start_refinement(requested=True):
+            messagebox.showinfo("최종 번역","Hy-MT로 번역한 대화가 있어야 실행할 수 있습니다.",parent=self.final_window)
+
+    def start_refinement(self, requested=False):
+        if not ((requested or getattr(self,"session_refine",False)) and self.session_engine=="hymt"
                 and self.conversation.rows):
             return False
         chat = self.conversation
@@ -1639,6 +1657,10 @@ class App:
                     status = f"최종 번역 검토 필요 · {warnings}개 구간 확인"
                 if path and output and not cancel.is_set():
                     dest = path.with_name(path.stem+"_최종번역.txt")
+                    for number in range(2,1000):
+                        if not dest.exists():
+                            break
+                        dest = path.with_name(f"{path.stem}_최종번역_{number}.txt")
                     with dest.open("x",encoding="utf-8-sig") as handle:
                         handle.writelines(output)
                     status += " · "+dest.name
@@ -2431,7 +2453,7 @@ class App:
                 argostranslate.package.install_from_path(path)
                 self.events.put(("status", f"{lang}→ko 번역 모델 설치 완료"))
             except Exception as exc:
-                self.events.put(("error", f"모델 설치 실패: {exc}"))
+                self.events.put(("job_error", f"모델 설치 실패: {exc}"))
         threading.Thread(target=task, daemon=True).start()
 
     def start(self):
@@ -2525,6 +2547,7 @@ class App:
         self.session_keep_korean = self.keep_korean.get() if hasattr(self,"keep_korean") else True
         self.user_stopped = False
         self.session_failure = ""
+        self.session_notice = ""
         self.stop_signal = threading.Event()
         self.running = True
         self.set_live_indicator("running")
@@ -2662,7 +2685,7 @@ class App:
                 stop_event=self.stop_signal,
             )
             if skipped_audio or skipped_translation:
-                self.events.put(("error",f"일부 누락 · 음성 {skipped_audio}개 · 번역 {skipped_translation}개"))
+                self.events.put(("partial_loss",f"일부 누락 · 음성 {skipped_audio}개 · 번역 {skipped_translation}개"))
             self.events.put(("speaker_review", voices.reconciliation()))
             diagnostics = (
                 f"Whisper {model_name} · 기본 구간 {seconds}초 · "
@@ -2688,7 +2711,7 @@ class App:
                 info = updater.find_update()
                 self.events.put(("update_found", info))
             except Exception as exc:
-                self.events.put(("error", f"업데이트 확인 실패: {exc}"))
+                self.events.put(("job_error", f"업데이트 확인 실패: {exc}"))
         threading.Thread(target=job, name="UpdateCheck", daemon=True).start()
 
     def apply_update(self, info):
@@ -2701,7 +2724,7 @@ class App:
                 version = updater.install_update(info)
                 self.events.put(("update_ready", version))
             except Exception as exc:
-                self.events.put(("error", f"업데이트 적용 실패: {exc}"))
+                self.events.put(("job_error", f"업데이트 적용 실패: {exc}"))
         threading.Thread(target=job, name="UpdateInstall", daemon=True).start()
 
     def restart_app(self):
@@ -2720,221 +2743,271 @@ class App:
             messagebox.showerror("재시작 오류", str(exc))
 
     def consume(self):
+        """Show queued results. One failed update must never stop the captions."""
         try:
             while True:
-                kind, data = self.events.get_nowait()
-                if kind == "status":
-                    self.status.set(data)
-                    if data.startswith("오디오 연결 완료:"):
-                        self.capture_started_at = time.monotonic()
-                elif kind == "hym_progress":
-                    self.status.set(data)
-                elif kind == "hym_installed":
-                    self._hym_install_busy = False
-                    self.hym_install_btn.config(state="normal")
-                    self.hym_model.set(data)
-                    self.engine.set("hymt")
-                    self.persist()
-                    self.status.set(f"{data} 설치 완료 · 번역을 시작하세요.")
-                    messagebox.showinfo(f"{data} 설치", f"설치 완료. {data}로 번역을 시작할 수 있습니다.")
-                elif kind == "hym_install_error":
-                    self._hym_install_busy = False
-                    self.hym_install_btn.config(state="normal")
-                    version = getattr(self, "_installing_hym_version", "Hy-MT2")
-                    self.status.set(f"{version} 설치 실패 · {data[:190]}")
-                    messagebox.showerror(
-                        f"{version} 설치 오류",
-                        data + "\n\n세부 내용은 '설치 오류 확인'에서 다시 볼 수 있습니다."
-                    )
-                elif kind == "scan_completed":
-                    self._audio_scan_busy = False
-                    auto = self._auto_start_pending
-                    self._auto_start_pending = False
-                    if auto:
-                        self.use_detected_audio_and_start(data)
-                    else:
-                        self.show_audio_scan(data)
-                elif kind == "scan_failed":
-                    self._audio_scan_busy = False
-                    self._auto_start_pending = False
-                    self.status.set("오디오 신호 검사 실패")
-                    messagebox.showerror("오디오 검사 실패", data)
-                elif kind == "model_loading":
-                    model_name, possibly_download = data
-                    self._model_loading_name = model_name
-                    self._model_loading_started = time.monotonic()
-                    self.status.set(
-                        f"Whisper {model_name} 초기화 중 · "
-                        + ("첫 사용 시 모델 자동 다운로드가 포함될 수 있습니다. "
-                           "PC의 인터넷 연결과 디스크 여유 공간을 확인하세요."
-                           if possibly_download else "로컬 모델을 불러오는 중입니다.")
-                    )
-                elif kind == "model_loaded":
-                    self._model_loading_started = None
-                    self._model_loading_name = None
-                    self.status.set(f"Whisper {data} 모델 로드 성공 · 오디오 수집 준비 중...")
-                elif kind == "audio_quality_report":
-                    self._translation_compare_busy = False
-                    self.status.set("음성 품질 검사 완료")
-                    summary, report_path = data
-                    if messagebox.askyesno("음성 품질 검사 완료", summary + "\n\n결과 폴더를 열까요?\n" + report_path):
-                        try:
-                            if os.name == "nt":
-                                os.startfile(str(Path(report_path).parent))
-                            else:
-                                subprocess.Popen(["xdg-open", str(Path(report_path).parent)])
-                        except OSError as exc:
-                            messagebox.showerror("결과 폴더 열기", str(exc))
-                elif kind == "audio_quality_error":
-                    self._translation_compare_busy = False
-                    self.status.set("음성 품질 검사 실패")
-                    messagebox.showerror("음성 품질 검사", data)
-                elif kind == "translation_compare_report":
-                    self._translation_compare_busy = False
-                    self.status.set("번역 비교 완료")
-                    messagebox.showinfo("Hy-MT 번역 비교", data)
-                elif kind == "model_report":
-                    self._model_check_busy = False
-                    self.status.set("모델 진단 완료 · 결과 팝업을 확인하세요.")
-                    messagebox.showinfo("LiveTranslator 모델 진단", data)
-                elif kind == "audio_level":
-                    rms, peak = data
-                    self.last_audio_meter_at = time.monotonic()
-                    dbfs = 20 * math.log10(max(float(rms), 1e-7))
-                    level = max(0, min(100, int((dbfs + 65) / 55 * 100)))
-                    self.audio_meter.set(level)
-                    if rms < 0.0005:
-                        state = "거의 무음 · 소리 출력 장치가 맞는지 확인"
-                    elif rms < 0.002:
-                        state = "매우 작은 신호 · Windows 출력 음량 확인"
-                    else:
-                        state = "오디오 입력 정상"
-                    if (rms >= 0.0005 and self.last_original_at is None
-                            and self.capture_started_at is not None
-                            and time.monotonic() - self.capture_started_at > 15):
-                        state += " · 음성 인식이 오래 걸림"
-                    self.audio_state.set(f"{state} ({dbfs:.0f} dBFS)")
-                elif kind == "update_found":
-                    if data is None:
-                        self.status.set(f"최신 버전입니다. (v{updater.current_version()})")
-                    elif messagebox.askyesno("LiveTranslator 업데이트",
-                        f"새 버전 v{data['version']}을 설치할까요?\n"
-                        "모델, 설정, 번역 기록은 그대로 유지됩니다."):
-                        self.apply_update(data)
-                    else:
-                        self.status.set("업데이트 취소됨")
-                elif kind == "update_ready":
-                    self.status.set(f"v{data} 업데이트 준비 완료")
-                    if messagebox.askyesno("업데이트 완료",
-                        f"코드 업데이트 v{data} 다운로드를 완료했습니다.\n지금 재시작할까요?"):
-                        self.restart_app()
-                elif kind == "error":
-                    if self.running:
-                        self.session_failure = str(data)[:180]
-                    self._model_loading_started = None
-                    self._model_loading_name = None
-                    self.status.set(f"오류: {data}")
-                elif kind == "speaker_review":
-                    self.conversation.reconcile(*data)
-                elif kind == "voice_info":
-                    self.conversation.engine.set(data)
-                elif kind == "voice_done":
-                    self._voice_busy = False
-                    self.conversation.engine.set(data[1])
-                    if data[0]:
-                        self.conversation.ai.set(True)
-                    self.status.set(data[1])
-                elif kind == "line_done":
-                    self._translation_compare_busy = False
-                    win,field,msg,result,error = data
-                    if win.winfo_exists():
-                        if error:
-                            msg.set(error)
-                        else:
-                            warning,sep,target = result.partition(" · ")
-                            bad = sep and warning.startswith("⚠")
-                            field.delete("1.0","end")
-                            field.insert("1.0",target if bad else result)
-                            msg.set(warning if bad else "재번역 완료 · 저장을 눌러 적용하세요.")
-                elif kind == "stage":
-                    phase,value = data
-                    if phase == "partial" and self.conversation.draft_ko:
-                        self._show_translation_preview("")
-                    self.conversation.stage(phase,value)
-                    if phase == "progress" and value[0] in self.conversation.queued:
-                        self.overlay_text.config(text="[임시] "+value[1])
-                    if value and phase in ("partial","queued"):
-                        self.overlay_text.config(text="[인식 중] "+str(value))
-                elif kind == "refined":
-                    self.final_update(*data)
-                    self.status.set(data[0]+" · 최종 번역에서 확인")
-                elif kind == "refine_done":
-                    self.final_update(data)
-                    self.status.set(data)
-                    self.summary_running = False
-                    self._start_ai_summary()
-                elif kind == "original":
-                    self.last_original_at = time.monotonic()
-                    self.original.insert("end", data + "\n")
-                    self.original.see("end")
-                    if hasattr(self, "conversation"):
-                        self.conversation.pending.configure(text="번역 중 · " + data[:85])
-                elif kind == "preview":
-                    self._show_translation_preview(data)
-                elif kind == "result":
-                    original, translated = data
-                    self._show_translation_preview("")
-                    overlay = translated
-                    if hasattr(self, "conversation"):
-                        label, caption = self.conversation.append(original, translated)
-                        overlay = label + "  " + caption
-                        original = "[" + label + "] " + original
-                    self._last_confirmed_overlay = overlay
-                    self.translated.insert("end", translated + "\n")
-                    self.translated.see("end")
-                    self.overlay_text.config(text=overlay)
-                    self.save_transcript(original, translated)
-                elif kind == "summary_status":
-                    self.status.set(data)
-                elif kind == "summary_complete":
-                    self.summary_running = False
-                    self.status.set(f"AI 요약 TXT 저장 완료 · {data}")
-                elif kind == "summary_error":
-                    self.summary_running = False
-                    self.status.set(f"AI 요약 TXT 생성 실패 · {data[:140]}")
-                elif kind == "ended":
-                    problem = self.end_problem(data)
-                    if hasattr(self,"conversation"):
-                        chat = self.conversation
-                        for turn in list(chat.queued.values()):
-                            chat.append(turn,"⚠ 번역 미처리 · "+str(turn))
-                        chat.clear_drafts()
-                        chat.pending.configure(text=problem or "실시간 번역 처리 종료")
-                    self._show_translation_preview("")
-                    if data and self.session_record_path is not None:
-                        try:
-                            with self.session_record_path.open("a", encoding="utf-8") as handle:
-                                handle.write(f"\n[처리 진단]\n{data}\n")
-                        except OSError as exc:
-                            self.status.set(f"오류: 처리 진단 저장 실패 · {exc}")
-                    self._model_loading_started = None
-                    self._model_loading_name = None
-                    if problem:
-                        self.final_update(problem)
-                        self.status.set(problem)
-                    elif not self.start_refinement():
-                        self._start_ai_summary()
-                    self.running = False
-                    self.set_live_indicator("idle")
-                    self.capture_started_at = None
-                    self.start_btn.config(state="normal")
-                    if hasattr(self, "profile_combo"):
-                        self.profile_combo.config(state="readonly")
-                    self.stop_btn.config(state="disabled")
-                    if not problem and not self.summary_running and self.stop_signal.is_set() and not self.status.get().startswith(("오류:", "오디오 캡처 오류:")):
-                        self.status.set(f"중지 완료 · {data}" if data else "중지 완료")
-        except queue.Empty:
+                try:
+                    kind, data = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self.handle_event(kind, data)
+                except Exception as exc:
+                    self.event_failed(kind, exc)
+            try:
+                self.show_waiting_state()
+            except Exception as exc:
+                self.event_failed("waiting_state", exc)
+        finally:
+            try:
+                self.root.after(100, self.consume)
+            except tk.TclError:
+                pass  # The window was closed.
+
+    def event_failed(self, kind, exc):
+        """Release the finished job, so its buttons work again, and log the cause."""
+        if kind == "ended":
+            self.running = False
+        elif kind in ("refine_done", "summary_complete", "summary_error"):
+            self.summary_running = False
+        elif kind in ("line_done", "translation_compare_report", "audio_quality_report", "audio_quality_error"):
+            self._translation_compare_busy = False
+        try:
+            path = APP_DIR / "ui_errors.log"
+            mode = "w" if path.exists() and path.stat().st_size > 200_000 else "a"
+            with path.open(mode, encoding="utf-8") as handle:
+                handle.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {kind}\n"
+                             + "".join(traceback.format_exception(exc)) + "\n")
+        except OSError:
             pass
+        try:
+            if kind == "ended":
+                self.set_live_indicator("idle")
+                self.start_btn.config(state="normal")
+                self.stop_btn.config(state="disabled")
+                self.profile_combo.config(state="readonly")
+            self.status.set(f"화면 표시 오류 · 자막은 계속됩니다 · {type(exc).__name__}: {str(exc)[:120]}")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def handle_event(self, kind, data):
+        if kind == "status":
+            self.status.set(data)
+            if data.startswith("오디오 연결 완료:"):
+                self.capture_started_at = time.monotonic()
+        elif kind == "hym_progress":
+            self.status.set(data)
+        elif kind == "hym_installed":
+            self._hym_install_busy = False
+            self.hym_install_btn.config(state="normal")
+            self.hym_model.set(data)
+            self.engine.set("hymt")
+            self.persist()
+            self.status.set(f"{data} 설치 완료 · 번역을 시작하세요.")
+            messagebox.showinfo(f"{data} 설치", f"설치 완료. {data}로 번역을 시작할 수 있습니다.")
+        elif kind == "hym_install_error":
+            self._hym_install_busy = False
+            self.hym_install_btn.config(state="normal")
+            version = getattr(self, "_installing_hym_version", "Hy-MT2")
+            self.status.set(f"{version} 설치 실패 · {data[:190]}")
+            messagebox.showerror(
+                f"{version} 설치 오류",
+                data + "\n\n세부 내용은 '설치 오류 확인'에서 다시 볼 수 있습니다."
+            )
+        elif kind == "scan_completed":
+            self._audio_scan_busy = False
+            auto = self._auto_start_pending
+            self._auto_start_pending = False
+            if auto:
+                self.use_detected_audio_and_start(data)
+            else:
+                self.show_audio_scan(data)
+        elif kind == "scan_failed":
+            self._audio_scan_busy = False
+            self._auto_start_pending = False
+            self.status.set("오디오 신호 검사 실패")
+            messagebox.showerror("오디오 검사 실패", data)
+        elif kind == "model_loading":
+            model_name, possibly_download = data
+            self._model_loading_name = model_name
+            self._model_loading_started = time.monotonic()
+            self.status.set(
+                f"Whisper {model_name} 초기화 중 · "
+                + ("첫 사용 시 모델 자동 다운로드가 포함될 수 있습니다. "
+                   "PC의 인터넷 연결과 디스크 여유 공간을 확인하세요."
+                   if possibly_download else "로컬 모델을 불러오는 중입니다.")
+            )
+        elif kind == "model_loaded":
+            self._model_loading_started = None
+            self._model_loading_name = None
+            self.status.set(f"Whisper {data} 모델 로드 성공 · 오디오 수집 준비 중...")
+        elif kind == "audio_quality_report":
+            self._translation_compare_busy = False
+            self.status.set("음성 품질 검사 완료")
+            summary, report_path = data
+            if messagebox.askyesno("음성 품질 검사 완료", summary + "\n\n결과 폴더를 열까요?\n" + report_path):
+                try:
+                    if os.name == "nt":
+                        os.startfile(str(Path(report_path).parent))
+                    else:
+                        subprocess.Popen(["xdg-open", str(Path(report_path).parent)])
+                except OSError as exc:
+                    messagebox.showerror("결과 폴더 열기", str(exc))
+        elif kind == "audio_quality_error":
+            self._translation_compare_busy = False
+            self.status.set("음성 품질 검사 실패")
+            messagebox.showerror("음성 품질 검사", data)
+        elif kind == "translation_compare_report":
+            self._translation_compare_busy = False
+            self.status.set("번역 비교 완료")
+            messagebox.showinfo("Hy-MT 번역 비교", data)
+        elif kind == "model_report":
+            self._model_check_busy = False
+            self.status.set("모델 진단 완료 · 결과 팝업을 확인하세요.")
+            messagebox.showinfo("LiveTranslator 모델 진단", data)
+        elif kind == "audio_level":
+            rms, peak = data
+            self.last_audio_meter_at = time.monotonic()
+            dbfs = 20 * math.log10(max(float(rms), 1e-7))
+            level = max(0, min(100, int((dbfs + 65) / 55 * 100)))
+            self.audio_meter.set(level)
+            if rms < 0.0005:
+                state = "거의 무음 · 소리 출력 장치가 맞는지 확인"
+            elif rms < 0.002:
+                state = "매우 작은 신호 · Windows 출력 음량 확인"
+            else:
+                state = "오디오 입력 정상"
+            if (rms >= 0.0005 and self.last_original_at is None
+                    and self.capture_started_at is not None
+                    and time.monotonic() - self.capture_started_at > 15):
+                state += " · 음성 인식이 오래 걸림"
+            self.audio_state.set(f"{state} ({dbfs:.0f} dBFS)")
+        elif kind == "update_found":
+            if data is None:
+                self.status.set(f"최신 버전입니다. (v{updater.current_version()})")
+            elif messagebox.askyesno("LiveTranslator 업데이트",
+                f"새 버전 v{data['version']}을 설치할까요?\n"
+                "모델, 설정, 번역 기록은 그대로 유지됩니다."):
+                self.apply_update(data)
+            else:
+                self.status.set("업데이트 취소됨")
+        elif kind == "update_ready":
+            self.status.set(f"v{data} 업데이트 준비 완료")
+            if messagebox.askyesno("업데이트 완료",
+                f"코드 업데이트 v{data} 다운로드를 완료했습니다.\n지금 재시작할까요?"):
+                self.restart_app()
+        elif kind == "error":
+            if self.running:
+                self.session_failure = str(data)[:180]
+            self._model_loading_started = None
+            self._model_loading_name = None
+            self.status.set(f"오류: {data}")
+        elif kind == "partial_loss":
+            # Skipped audio leaves a gap, but the rest of the meeting is intact.
+            self.session_notice = str(data)
+        elif kind == "job_error":
+            self.status.set(f"오류: {data}")
+        elif kind == "speaker_review":
+            self.conversation.reconcile(*data)
+        elif kind == "voice_info":
+            self.conversation.engine.set(data)
+        elif kind == "voice_done":
+            self._voice_busy = False
+            self.conversation.engine.set(data[1])
+            if data[0]:
+                self.conversation.ai.set(True)
+            self.status.set(data[1])
+        elif kind == "line_done":
+            self._translation_compare_busy = False
+            win,field,msg,result,error = data
+            if win.winfo_exists():
+                if error:
+                    msg.set(error)
+                else:
+                    warning,sep,target = result.partition(" · ")
+                    bad = sep and warning.startswith("⚠")
+                    field.delete("1.0","end")
+                    field.insert("1.0",target if bad else result)
+                    msg.set(warning if bad else "재번역 완료 · 저장을 눌러 적용하세요.")
+        elif kind == "stage":
+            phase,value = data
+            if phase == "partial" and self.conversation.draft_ko:
+                self._show_translation_preview("")
+            self.conversation.stage(phase,value)
+            if phase == "progress" and value[0] in self.conversation.queued:
+                self.overlay_text.config(text="[임시] "+value[1])
+            if value and phase in ("partial","queued"):
+                self.overlay_text.config(text="[인식 중] "+str(value))
+        elif kind == "refined":
+            self.final_update(*data)
+            self.status.set(data[0]+" · 최종 번역에서 확인")
+        elif kind == "refine_done":
+            self.final_update(data)
+            self.status.set(data)
+            self.summary_running = False
+            self._start_ai_summary()
+        elif kind == "original":
+            self.last_original_at = time.monotonic()
+            self.original.insert("end", data + "\n")
+            self.original.see("end")
+            if hasattr(self, "conversation"):
+                self.conversation.pending.configure(text="번역 중 · " + data[:85])
+        elif kind == "preview":
+            self._show_translation_preview(data)
+        elif kind == "result":
+            original, translated = data
+            self._show_translation_preview("")
+            overlay = translated
+            if hasattr(self, "conversation"):
+                label, caption = self.conversation.append(original, translated)
+                overlay = label + "  " + caption
+                original = "[" + label + "] " + original
+            self._last_confirmed_overlay = overlay
+            self.translated.insert("end", translated + "\n")
+            self.translated.see("end")
+            self.overlay_text.config(text=overlay)
+            self.save_transcript(original, translated)
+        elif kind == "summary_status":
+            self.status.set(data)
+        elif kind == "summary_complete":
+            self.summary_running = False
+            self.status.set(f"AI 요약 TXT 저장 완료 · {data}")
+        elif kind == "summary_error":
+            self.summary_running = False
+            self.status.set(f"AI 요약 TXT 생성 실패 · {data[:140]}")
+        elif kind == "ended":
+            problem = self.end_problem(data)
+            if hasattr(self,"conversation"):
+                chat = self.conversation
+                for turn in list(chat.queued.values()):
+                    chat.append(turn,"⚠ 번역 미처리 · "+str(turn))
+                chat.clear_drafts()
+                chat.pending.configure(text=problem or self.session_notice or "실시간 번역 처리 종료")
+            self._show_translation_preview("")
+            if data and self.session_record_path is not None:
+                try:
+                    with self.session_record_path.open("a", encoding="utf-8") as handle:
+                        handle.write(f"\n[처리 진단]\n{data}\n")
+                except OSError as exc:
+                    self.status.set(f"오류: 처리 진단 저장 실패 · {exc}")
+            self._model_loading_started = None
+            self._model_loading_name = None
+            if problem:
+                self.final_update(problem)
+                self.status.set(problem)
+            elif not self.start_refinement():
+                self._start_ai_summary()
+            self.running = False
+            self.set_live_indicator("idle")
+            self.capture_started_at = None
+            self.start_btn.config(state="normal")
+            if hasattr(self, "profile_combo"):
+                self.profile_combo.config(state="readonly")
+            self.stop_btn.config(state="disabled")
+            if not problem and not self.summary_running and self.stop_signal.is_set() and not self.status.get().startswith(("오류:", "오디오 캡처 오류:")):
+                self.status.set(f"중지 완료 · {data}" if data else "중지 완료")
+
+    def show_waiting_state(self):
         if (self.running and self.capture_started_at is not None
                 and (self.last_audio_meter_at is None
                      or time.monotonic() - self.last_audio_meter_at > 5)
@@ -2956,7 +3029,6 @@ class App:
                 self.status.set(
                     f"Whisper {model} 준비 중 · {seconds_waiting}초 경과 · {detail}"
                 )
-        self.root.after(100, self.consume)
 
     def close(self):
         """Exit from the dedicated button or title-bar X; stop capture first."""

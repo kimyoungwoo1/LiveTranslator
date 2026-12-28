@@ -74,7 +74,8 @@ class DashboardTests(unittest.TestCase):
 
     def test_model_loading_status_is_not_silent_and_marks_completion(self):
         worker = ast.get_source_segment(SRC, app_method("capture_and_translate"))
-        ui = ast.get_source_segment(SRC, app_method("consume"))
+        ui = (ast.get_source_segment(SRC, app_method("handle_event"))
+              + ast.get_source_segment(SRC, app_method("show_waiting_state")))
         self.assertIn('("model_loading", (model_name, path == model_name))', worker)
         self.assertIn('("model_loaded", model_name)', worker)
         self.assertIn('elif kind == "model_loading":', ui)
@@ -118,7 +119,7 @@ class DashboardTests(unittest.TestCase):
         namespace["_show_translation_preview"](app, "")
         app.translated.insert.assert_not_called()
         app.overlay_text.config.assert_called_with(text="확정")
-        consume = ast.get_source_segment(SRC, app_method("consume"))
+        consume = ast.get_source_segment(SRC, app_method("handle_event"))
         preview_branch = consume.split('elif kind == "preview":', 1)[1].split(
             'elif kind == "result":', 1)[0]
         self.assertNotIn("save_transcript", preview_branch)
@@ -142,7 +143,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("self.root.destroy()", method)
 
     def test_status_indicator_is_refreshed_on_start_stop_end(self):
-        for method in ("start", "stop", "consume"):
+        for method in ("start", "stop", "handle_event"):
             code = ast.get_source_segment(SRC, app_method(method))
             self.assertIn("self.set_live_indicator(", code)
 

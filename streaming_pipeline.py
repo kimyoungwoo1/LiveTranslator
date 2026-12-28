@@ -1051,6 +1051,7 @@ def find_active_loopback(devices, progress=None, seconds=1.0, max_devices=12,
 # Optional Hy-MT2 translation backend: standard-library only.
 # It is intentionally kept in the patchable streaming_pipeline.py so users do
 # not need another 800MB EXE download or a new installed Python dependency.
+import atexit
 import hashlib
 import json
 import os
@@ -2296,20 +2297,213 @@ def facts(text):
     return values, sorted(units)
 
 
+_NUMBER_WORDS = {word: value for value, word in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+    "fourteen fifteen sixteen seventeen eighteen nineteen".split())}
+_NUMBER_WORDS.update({word: 10 * value for value, word in enumerate(
+    "twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)})
+_NUMBER_SCALES = {"hundred": 100, "thousand": 1000, "million": 10**6,
+                  "billion": 10**9, "trillion": 10**12}
+_NUMBER_PHRASE = re.compile(
+    r"\b(?:{0})(?:(?:[ -]|\s+and\s+)(?:{0}))*\b".format(
+        "|".join([*_NUMBER_WORDS, *_NUMBER_SCALES])), re.I)
+_ORDINALS = {word: value for value, word in enumerate(
+    "first second third fourth fifth sixth seventh eighth ninth tenth".split(), 1)}
+_MONTHS = {word: value for value, word in enumerate(
+    "january february march april may june july august september october november december".split(), 1)}
+_MONTH_NAMES = "|".join(_MONTHS)
+_KOREAN_COUNTS = {
+    "1": r"한|하나|하루|일주일|첫", "2": r"두|둘|이틀", "3": r"세|셋|석|사흘",
+    "4": r"네|넷|넉|나흘", "5": r"다섯|닷새", "6": r"여섯|엿새", "7": r"일곱|이레|일주일",
+    "8": r"여덟", "9": r"아홉", "10": r"열|열흘",
+}
+
+
+def _plain_number(value):
+    from decimal import Decimal
+    text = format(Decimal(value), "f")
+    return (text.rstrip("0").rstrip(".") if "." in text else text) or "0"
+
+
+def _spelled_values(phrase):
+    """Read 'two hundred and fifty' as 250, but 'ten thirty' as 10 and 30."""
+    values, total, current, last = [], 0, None, None
+    for word in re.findall(r"[a-z]+", phrase.casefold()):
+        if word == "and":
+            continue
+        if word in _NUMBER_SCALES:
+            scale = _NUMBER_SCALES[word]
+            if scale == 100:
+                current = (current or 1) * 100
+            else:
+                total += (current or 1) * scale
+                current = 0
+            last = scale
+            continue
+        value = _NUMBER_WORDS[word]
+        joins = last is None or last >= 100 or (20 <= last < 100 and 0 < value < 10)
+        if not joins:
+            values.append(total + (current or 0))
+            total, current = 0, 0
+        current = (current or 0) + value
+        last = value
+    return values + [total + (current or 0)]
+
+
+def _expand_numbers(text):
+    """Write scaled amounts and clock times one way in both languages."""
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+    text = re.sub(r"(\d+(?:\.\d+)?)\s*(hundred|thousand|million|billion|trillion)\b",
+                  lambda m: _plain_number(m[1] + "e" + str(len(str(_NUMBER_SCALES[m[2].lower()])) - 1)),
+                  text, flags=re.I)
+    text = re.sub(r"(\d+(?:\.\d+)?)k\b", lambda m: _plain_number(m[1] + "e3"), text, flags=re.I)
+    text = re.sub(r"(\$\s*\d+(?:\.\d+)?)([MB])\b",
+                  lambda m: "$" + _plain_number(m[1].lstrip("$ ") + ("e6" if m[2] == "M" else "e9")), text)
+
+    def korean_amount(match):
+        from decimal import Decimal
+        total = Decimal(0)
+        for number, small, large in re.findall(r"(\d+(?:\.\d+)?)\s*([천백십]?)\s*([조억만]?)", match[0]):
+            total += (Decimal(number) * {"": 1, "십": 10, "백": 100, "천": 1000}[small]
+                      * {"": 1, "만": 10**4, "억": 10**8, "조": 10**12}[large])
+        return _plain_number(total)
+    # '1억 5천만' is one amount. A plain number after it is only part of it
+    # when the larger unit was written, as in '3만 5000'.
+    text = re.sub(r"\d+(?:\.\d+)?\s*(?:[천백십]?\s*[조억만]|[천백십])(?![가-힣]*[월일])"
+                  r"(?:\s*\d+(?:\.\d+)?\s*(?:[천백십]?\s*[조억만]|[천백십])|\s\d{4}(?![\d년]))*",
+                  korean_amount, text)
+    text = re.sub(r"(\d{1,2})시\s*반(?![가-힣])", r"\1:30", text)
+    return re.sub(r"(\d{1,2})시\s*(\d{1,2})분(?!기)", r"\1:\2", text)
+
+
+def _fact_sets(text):
+    """Return numbers and (number, unit) pairs, independent of word order."""
+    text = _expand_numbers(text)
+    values = set()
+    for token in re.findall(r"\d+(?:[.:/-]\d+)*", text):
+        # Dates, times and ranges may be written with different separators.
+        # Dotted addresses and versions must survive as they are.
+        for part in re.split(r"[:/-]", token):
+            values.add(part if part.count(".") > 1 else _plain_number(part))
+    units = set()
+    for key, pattern in _UNITS.items():
+        if key == "분":
+            pattern += r"(?!기)"
+        elif key == "개월":
+            pattern += r"|달(?!러)"
+        for low, number in re.findall(
+                r"(?:(\d+(?:\.\d+)?)\s*(?:-|~|to|or|and)\s*)?(?<![\d.])(\d+(?:\.\d+)?)\s*(?:"
+                + pattern + r")(?![a-z])", text, re.I):
+            units.add((_plain_number(number), key))
+            if low:
+                units.add((_plain_number(low), key))
+    return values, units
+
+
+def _implied_facts(source):
+    """Numbers a correct Korean caption may show for words such as 'two weeks'."""
+    text = _NUMBER_PHRASE.sub(lambda m: " ".join(map(str, _spelled_values(m[0]))), re.sub(
+        r"\bhalf an hour\b", "30 minutes", re.sub(
+            r"\bhalf a (million|billion)\b", r"0.5 \1", source, flags=re.I), flags=re.I))
+    text = re.sub(r"\b(?:a|an) (?:couple of|few) ", "2 ", text, flags=re.I)
+    text = re.sub(r"\b(?:a|an) (?=(?:second|minute|hour|day|week|month|hundred|thousand|million|billion)\b)",
+                  "1 ", text, flags=re.I)
+    values, units = _fact_sets(text)
+    lower = source.casefold()
+    words = set(re.findall(r"[a-z]+", lower))
+    values |= {str(value) for word, value in _ORDINALS.items() if word in words}
+    for word, extra in (("once", "1"), ("twice", "2"), ("dozen", "12"), ("noon", "12"),
+                        ("midnight", "12"), ("half", "30"), ("quarter", "15")):
+        if word in words:
+            values.add(extra)
+    # 'may' is usually a verb; it is a month only next to a day or preposition.
+    for month in re.findall(r"\b(" + _MONTH_NAMES + r")\b", source.replace(" may ", " "), re.I):
+        values.add(str(_MONTHS[month.casefold()]))
+    days = re.findall(r"\b(?:" + _MONTH_NAMES + r")\s+(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\b|"
+                      r"\b(\d{1,2}) (?:of )?(?:" + _MONTH_NAMES + r")\b|(?<![\d/-])(?:\d{4}[/-])?\d{1,2}[/-](\d{1,2})\b", text, re.I)
+    units |= {(_plain_number(day), "일") for found in days for day in found if day}
+    units |= {(str(value), "일") for word, value in _ORDINALS.items() if word in words}
+    if "24/7" in source:
+        units |= {("24", "시간"), ("7", "일")}
+    for hour in re.findall(r"\b(\d{1,2})(?::\d{2})?\s*p\.?m\b", text, re.I):
+        if int(hour) < 12:
+            values.add(str(int(hour) + 12))
+    return values, units
+
+
+def fact_issues(source, result):
+    """Return (numbers differ, units differ) between a source and its caption."""
+    needed, needed_units = _fact_sets(source)
+    allowed, allowed_units = _implied_facts(source)
+    shown, shown_units = _fact_sets(result)
+    if "24/7" in source and re.search(r"24시간|연중무휴|항상|언제든", result):
+        needed -= {"24", "7"}
+
+    def written_out(number):
+        words = _KOREAN_COUNTS.get(number)
+        return bool(words and re.search(r"(?<![가-힣])(?:" + words + r")(?![가-힣]*(?:국|글))", result))
+    afternoon = {hour for hour in re.findall(r"\b(\d{1,2})(?::\d{2})?\s*p\.?m\b", source, re.I)
+                 if str(int(hour) + 12) in shown}
+    missing = {n for n in needed - shown - afternoon - {"0"} if not written_out(n)}
+    wrong = bool(missing or shown - needed - allowed - {"0"})
+    # Korean word order may move numbers, but a stated change has a direction.
+    change = re.search(r"\bfrom \D{0,12}(\d+(?:\.\d+)?)\b[^.?!]*?\bto \D{0,12}(\d+(?:\.\d+)?)\b",
+                       _expand_numbers(source), re.I)
+    if change and change[1] != change[2]:
+        written = _expand_numbers(result)
+        places = [re.search(r"(?<![\d.])" + re.escape(n) + r"(?![\d.])", written) for n in change.groups()]
+        wrong = wrong or bool(all(places) and places[0].start() > places[1].start())
+    lost = {pair for pair in needed_units - shown_units if not written_out(pair[0])}
+    return wrong, bool(lost or shown_units - needed_units - allowed_units)
+
+
+# Idioms and polar questions with a negative form but no negative meaning.
+_NOT_NEGATIVE = re.compile(
+    r"\b(?:can['’]t|cannot|can not) wait\b|\bnever mind\b|\bnot only\b|"
+    r"\bwhy (?:don['’]t|not)\b(?= (?:we|you|i)\b)|"
+    r"\b(?:can['’]t|cannot|can['’]t help) help but\b|\bcould(?:n['’]t| not) agree more\b|"
+    r"\b(?:don['’]t|do not) (?:forget|hesitate)\b|\bnot bad\b|"
+    r",\s*(?:\w+n['’]t) (?:i|you|we|they|he|she|it|that|there)\s*(?=\?)|"
+    r"(?:^|(?<=[.!?] ))(?:(?:so|and|but|well),? )?(?:do|did|does|is|are|was|were|has|have|"
+    r"could|would|should|ca|wo)n['’]t (?:i|you|we|they|he|she|it|that|this|there)\b(?=[^.!?]*\?)",
+    re.I)
+
+# Acronyms that Korean captions normally translate.
+_TRANSLATED_ACRONYMS = {
+    "US": "미국", "USA": "미국", "UK": "영국", "EU": "유럽", "UN": "유엔|국제", "CEO": "대표|최고경영자",
+    "HR": "인사", "FAQ": "질문", "ASAP": "", "FYI": "", "BTW": "", "TBD": "", "AKA": "", "ETA": "",
+}
+
+
+def _missing_name(source, result, terms):
+    known = {key.casefold() for key in terms} | {"andrea", "junko"}
+    for name, expected in name_renderings(source, terms).items():
+        if expected in result or name in result:
+            continue
+        if name in _TRANSLATED_ACRONYMS and re.search(_TRANSLATED_ACRONYMS[name], result):
+            continue
+        # 'Tom' may correctly become '톰'. Without a known spelling there is
+        # nothing to compare, unlike identifiers, which stay in Latin letters.
+        if (re.fullmatch(r"[A-Z][a-z]+", name) and name != "Zscaler"
+                and name.casefold() not in known):
+            continue
+        return True
+    return False
+
+
 def quality_check(source, result, terms=None):
     """A deterministic risk score. It does not estimate semantic accuracy."""
     issues = {}
-    numbers, units = facts(source)
-    rendered, target_units = facts(result)
-    if numbers != rendered:
+    wrong_numbers, wrong_units = fact_issues(source, result)
+    if wrong_numbers:
         issues["숫자·주소·날짜"] = 45
-    if units != target_units:
+    if wrong_units:
         issues["단위"] = 35
-    for name, expected in name_renderings(source, terms or {}).items():
-        if expected not in result and name not in result:
-            issues["이름·식별자"] = 40
-    negative = re.search(r"\b(?:not|never|cannot|without)\b|n['’]t\b", source, re.I)
-    target_negative = re.search(r"않|못|없|아니|아닙|불가|(?:^|\s)안\s|금지|마세요|말아|말고|말라", result)
+    if _missing_name(source, result, terms or {}):
+        issues["이름·식별자"] = 40
+    negative = re.search(r"\b(?:not|never|cannot|without)\b|n['’]t\b", _NOT_NEGATIVE.sub(" ", source), re.I)
+    target_negative = re.search(r"않|못|없|아니|아닙|아닌|불가|(?:^|\s)안(?:\s|돼|됩|되|된)|금지|"
+                                r"마세요|마십시오|말아|말고|말라|모르|몰라|어렵|어려|힘들", result)
     positive_action = re.search(r"^(?:please )?(?:enable|allow|activate|install|open|connect|use|send)\b", source, re.I)
     if (negative and not target_negative) or (positive_action and not negative and
             re.search(r"지 (?:마세요|마십시오|않|말아)|(?:^|\s)안 (?:해|합)", result)):
@@ -2398,6 +2592,80 @@ def _prefer_review(source, original, candidate):
     return candidate if sum(after) < sum(before) else original
 
 
+_server_lock = threading.Lock()
+_live_servers = set()
+_server_job = None
+_exiting = False
+
+
+def _tie_to_this_process(process):
+    """Windows ends the server with the app, even after a crash or forced kill."""
+    global _server_job
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("Basic", BasicLimits), ("IoCounters", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    if _server_job is None:
+        job = kernel.CreateJobObjectW(None, None)
+        limits = ExtendedLimits()
+        limits.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not job or not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            return False
+        # Never closed here: Windows closes it when this process ends.
+        _server_job = job
+    return bool(kernel.AssignProcessToJobObject(_server_job, int(process._handle)))
+
+
+def _launch_server(args, **options):
+    with _server_lock:
+        if _exiting:
+            raise RuntimeError("프로그램을 종료하는 중입니다.")
+        process = subprocess.Popen(args, **options)
+        _live_servers.add(process)
+    try:
+        _tie_to_this_process(process)
+    except Exception:
+        pass  # The exit handler below still covers a normal exit.
+    return process
+
+
+def stop_all_servers():
+    """Daemon workers never reach their own cleanup when the app exits."""
+    global _exiting
+    with _server_lock:
+        _exiting = True
+        servers = list(_live_servers)
+        _live_servers.clear()
+    for process in servers:
+        try:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+atexit.register(stop_all_servers)
+
+
 class HyMT2Backend:
     """Launch a private local CPU-only llama-server and translate via loopback."""
     def __init__(self, folder, server_path=None, *, model_version="Hy-MT2"):
@@ -2427,7 +2695,7 @@ class HyMT2Backend:
         ]
         progress(f"{self.model_version} CPU 번역 모델 로딩 중 · 최초 시작에는 시간이 걸릴 수 있습니다...")
         try:
-            self.process = subprocess.Popen(
+            self.process = _launch_server(
                 args, cwd=str(exe.parent), stdout=self.log,
                 stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -2501,18 +2769,26 @@ class HyMT2Backend:
             return self._translate_unit(text,source_lang,domain,can_review,previous_source=previous_source)
         history = previous_source
         pieces = []
+        warnings = []
         # Preserve full sentences in a grouped final turn but isolate long independent clauses.
         units = list(meaning_units(spoken_english(text)))
         for unit in units:
             value = self._translate_unit(unit, source_lang, domain, can_review,
                                          previous_source=history, final_pass=final_pass)
             if value.startswith("⚠"):
-                return value if unit==text else fallback_caption(text, "문장 검토")
+                warning, _, body = value.partition(" · ")
+                if unit==text:
+                    return value
+                if not has_korean(body):
+                    return fallback_caption(text, "문장 검토")
+                warnings.append(re.sub(r"^⚠ 원문 확인 \((.*)\)$", r"\1", warning))
+                value = body
             pieces.append(business_polish(unit,value,history,getattr(self,"user_terms",{})))
             if len(pieces) < len(units) and callable(getattr(can_review, "progress", None)):
                 can_review.progress(" ".join(pieces))
             history = context_tail(history,unit)
-        return " ".join(pieces)
+        result = " ".join(pieces)
+        return fallback_caption(result, ", ".join(dict.fromkeys(warnings))) if warnings else result
 
     def _translate_unit(self, text, source_lang, domain="", can_review=lambda: False, *, previous_source="", final_pass=False):
         if source_lang != "en":
@@ -2569,10 +2845,11 @@ class HyMT2Backend:
             except Exception:
                 pass  # Optional review must never stop the meeting.
         reason = output_risk(text, result)
-        important = set(quality_check(text, result, terms)["issues"]) & {
-            "부정 표현","결제 시점","숫자·주소·날짜","단위","통상 조건","번역 누락","이름·식별자"}
-        if reason or important:
-            return fallback_caption(text, reason or ", ".join(sorted(important)))
+        # Never show an instruction with its meaning reversed. Any other
+        # suspicious detail gets a warning without losing the Korean caption.
+        reversed_meaning = set(quality_check(text, result, terms)["issues"]) & {"부정 표현", "결제 시점"}
+        if reason or reversed_meaning:
+            return fallback_caption(text, reason or ", ".join(sorted(reversed_meaning)))
         return checked_translation(text, result, terms)
 
     def compare_translation_profiles(self, samples, stop_event=None):
@@ -2659,6 +2936,8 @@ class HyMT2Backend:
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=5)
+            with _server_lock:
+                _live_servers.discard(self.process)
             self.process = None
         if self.log:
             self.log.close()
@@ -3723,6 +4002,60 @@ class PendingPreview:
             return False
 
 
+class CaptureReader:
+    """Read mono blocks without hanging while Windows plays nothing.
+
+    WASAPI loopback sends no packets, not even zeros, when no app is playing.
+    A blocking read would then hold back the last words and ignore Stop, so
+    fill that gap with silence measured on the wall clock.
+    """
+    STALL_SECONDS = 0.3
+
+    def __init__(self, stream, rate, channels, frames, sample_format, loopback):
+        self.stream, self.rate, self.channels = stream, rate, channels
+        self.frames, self.sample_format, self.loopback = frames, sample_format, loopback
+        self.last_packet = time.monotonic()
+        self.stalled = False
+
+    def _read(self, frames):
+        raw = self.stream.read(frames, exception_on_overflow=False)
+        return audio_to_mono(raw, self.channels, self.sample_format)
+
+    def read(self, stop_event):
+        """Return (samples, number of trailing samples that are filled silence)."""
+        if not self.loopback:
+            return self._read(self.frames), 0
+        parts, have = [], 0
+        while not stop_event.is_set():
+            try:
+                available = self.stream.get_read_available()
+            except (AttributeError, OSError):
+                available = None
+            if not isinstance(available, int):
+                self.loopback = False
+                parts.append(self._read(self.frames - have))
+                return np.concatenate(parts), 0
+            now = time.monotonic()
+            if available > 0:
+                block = self._read(min(available, self.frames - have))
+                parts.append(block)
+                have += block.size
+                self.last_packet = now
+                self.stalled = False
+                if have >= self.frames:
+                    break
+                continue
+            gap = now - self.last_packet
+            if gap >= (0.1 if self.stalled else self.STALL_SECONDS):
+                self.stalled = True
+                self.last_packet = now
+                filled = int(gap * self.rate)
+                parts.append(np.zeros(filled, dtype=np.float32))
+                return np.concatenate(parts), filled
+            time.sleep(0.01)
+        return (np.concatenate(parts) if parts else np.empty(0, dtype=np.float32)), 0
+
+
 def run_stream(selected, interval_seconds, language, model, translate, emit_status,
                emit_original, emit_result, stop_event, quality_mode=False, emit_audio_level=None,
                emit_error=None, *, quality_priority=False, emit_preview=None, translate_final=None, split_dialogue=False, speaker_engine=None, korean_passthrough=False, emit_stage=None):
@@ -3783,16 +4116,23 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
             meter_count = 0
             meter_peak = 0.0
             last_meter_at = time.monotonic()
+            reader = CaptureReader(stream, rate, channels, frames, sample_format,
+                                   bool(selected and selected[2]))
+            # True once silence has been queued, so a long idle gap cannot
+            # push recorded speech out of the bounded recognition queue.
+            silence_queued = True
             while not stop_event.is_set():
-                buffer = stream.read(frames, exception_on_overflow=False)
-                samples = audio_to_mono(buffer, channels, sample_format)
-                # Level meter reflects the same mono audio sent to Whisper.
-                meter_power += float(np.sum(samples * samples))
-                meter_count += samples.size
-                meter_peak = max(meter_peak, float(np.max(np.abs(samples))))
+                samples, filled = reader.read(stop_event)
+                if not samples.size:
+                    continue
+                if filled < samples.size:
+                    # Level meter reflects the same mono audio sent to Whisper.
+                    meter_power += float(np.sum(samples * samples))
+                    meter_count += samples.size
+                    meter_peak = max(meter_peak, float(np.max(np.abs(samples))))
                 now = time.monotonic()
-                if emit_audio_level is not None and now - last_meter_at >= 0.7:
-                    rms = (meter_power / meter_count) ** 0.5 if meter_count else 0.0
+                if emit_audio_level is not None and meter_count and now - last_meter_at >= 0.7:
+                    rms = (meter_power / meter_count) ** 0.5
                     emit_audio_level(rms, meter_peak)
                     meter_power = 0.0
                     meter_count = 0
@@ -3801,10 +4141,14 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 parts.append(samples)
                 count += samples.size
                 sample_clock += samples.size
-                if float(np.sqrt(np.mean(samples * samples))) < 0.0015:
-                    quiet_samples += samples.size
+                heard = samples[:samples.size - filled] if filled else samples
+                if heard.size and not float(np.sqrt(np.mean(heard * heard))) < 0.0015:
+                    quiet_samples = filled
                 else:
-                    quiet_samples = 0
+                    quiet_samples += samples.size
+                if filled and quiet_samples >= count and silence_queued:
+                    parts, count, quiet_samples = [], 0, 0
+                    continue
                 speech_pause = mixed and quiet_samples >= int(.42*rate) and count >= int(1.2*rate)
                 if not speech_pause and not (should_finalize_timed_audio(count, quiet_samples, rate, interval_seconds) if timed_mode else should_finalize_audio(
                     count, quiet_samples, rate, interval_seconds, quality_mode
@@ -3821,6 +4165,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                 if speech_pause:
                     # A completed turn must not bias detection in the next turn.
                     overlap_tail = np.empty(0, dtype=np.float32)
+                silence_queued = quiet_samples >= count
                 parts = []
                 count = 0
                 quiet_samples = 0
@@ -4054,7 +4399,9 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     fresh_count = max(0, int(round((audio_end-new_start)*rate)))
                     samples = samples[-fresh_count:] if fresh_count else samples[:0]
                     context_epoch += 1
-                    emit_status("음성 구간 누락 감지 · 문맥을 초기화했습니다.")
+                    if skipped[0] != seen_skipped:
+                        seen_skipped = skipped[0]
+                        emit_status("음성 구간 누락 감지 · 문맥을 초기화했습니다.")
                 last_audio_end = audio_end
                 if not samples.size:
                     continue

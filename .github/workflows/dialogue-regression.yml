@@ -6,6 +6,7 @@ on:
       - 'streaming_pipeline.py'
       - 'app_core.py'
       - 'test_dialogue_quality.py'
+      - 'tests/test_recovery_0132.py'
       - 'benchmarks/public_audio_replay.py'
       - '.github/workflows/dialogue-regression.yml'
 permissions:
@@ -25,4 +26,5 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install numpy scipy onnxruntime faster-whisper pyarrow huggingface_hub
       - run: python -m unittest -v test_dialogue_quality
+      - run: python -m unittest discover -s tests -p 'test_recovery_0132.py' -k IdleLoopback -v
       - run: python benchmarks/public_audio_replay.py
