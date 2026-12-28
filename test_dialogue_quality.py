@@ -145,7 +145,9 @@ class Dialogue(unittest.TestCase):
         b.translate = Mock(side_effect=["일반적으로 30일이 지나가는데도", "통상 30일입니다."])
         self.assertEqual(b.translate_final("Usually it is 30 days.", "en", can_review=lambda: True,
                                            previous_source="Terms"), "통상 30일입니다.")
-        self.assertEqual(b.translate.call_args.kwargs["previous_source"], "Terms")
+        # The sentence is sent with its context; the second opinion goes without.
+        self.assertEqual(b.translate.call_args_list[0].kwargs["previous_source"], "Terms")
+        self.assertNotIn("previous_source", b.translate.call_args.kwargs)
 
 class SpeakerTests(unittest.TestCase):
     def test_assignment_and_change(self):

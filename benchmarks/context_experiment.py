@@ -226,7 +226,8 @@ def main():
         old = old_app.HyMT2Backend("/tmp/none", model_version=backend.model_version)
         old.process, old.port = server, port
         for name, turns in DIALOGUES.items():
-            for label, engine in (("v0133", old), ("v0134", backend)):
+            for label, engine in (("turns2", backend), ("turns3", backend)):
+                app.DIALOGUE_TURNS = int(label[-1])
                 previous = ""
                 for who, text in turns:
                     record(label, name, who, text, lambda: engine.translate_final(

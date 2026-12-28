@@ -48,6 +48,13 @@ class DialoguePrompt(unittest.TestCase):
                          "정말 죄송합니다.")
         self.assertNotIn("previous_source", backend.translate.call_args.kwargs)
 
+    def test_chinese_characters_never_reach_the_caption(self):
+        backend = self.backend("네, 좋습니다. 确认하겠습니다.", "네, 确认하겠습니다.", "네, 확인하겠습니다.")
+        self.assertEqual(backend.translate_final("Okay, I'll check.", "en", previous_source="Is it open?"),
+                         "네, 확인하겠습니다.")
+        self.assertEqual(backend.translate.call_args.kwargs["prompt_profile"], "review")
+        self.assertFalse(self.p.foreign_script("We met 田中 today.", "오늘 田中 씨를 만났습니다."))
+
     def test_casual_endings_become_polite(self):
         polite = self.p.polite_endings
         self.assertEqual(polite("무슨 일이 있었어?"), "무슨 일이 있었어요?")

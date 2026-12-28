@@ -714,6 +714,7 @@ def business_polish(text, result, history="", terms=None):
     if re.search(r"(?i)appreciate your help",text):
         result = result.replace("도와주신 점 감사합니다","도와주셔서 감사합니다")
     result = re.sub(r"(저희가|제가|저희는|저는) \1 ",r"\1 ",result)
+    result = result.replace("저희도 저희와 거래해", "저희도 거래해")
     return result.replace("저희는 저희가 ", "저희가 ")
 
 
@@ -2294,9 +2295,10 @@ def meeting_prompt(text, mode, terms):
     return style + constraints + "\n" + hints
 
 
+DIALOGUE_TURNS = 3  # Earlier sentences sent with the current one.
 _DIALOGUE_STYLES = {
-    "비즈니스": "自然流畅的韩语商务口语，句尾统一使用礼貌的敬语（-습니다/-습니까/-세요），不使用半语和“당신”",
-    "기술 회의": "自然流畅的韩语技术会议口语，句尾统一使用礼貌的敬语（-습니다/-습니까/-세요），"
+    "비즈니스": "自然流畅的韩语商务口语，句尾统一使用礼貌的합니다체，不使用半语和“당신”",
+    "기술 회의": "自然流畅的韩语技术会议口语，句尾统一使用礼貌的합니다체，"
                  "产品名、协议、端口和IP保持原文，不使用半语和“당신”",
     "일반 대화": "自然流畅的韩语日常口语，句尾统一使用礼貌的해요체，不使用半语和“당신”",
 }
@@ -2329,7 +2331,7 @@ def _build_dialogue_prompt(text, previous_source="", mode="비즈니스", terms=
     """
     pairs = _dialogue_terms(text, terms or {})
     prompt = ("参考下面的翻译：\n" + "".join(f"{a} 翻译成 {b}\n" for a, b in pairs) + "\n") if pairs else ""
-    past = [line.strip() for line in previous_source.splitlines() if line.strip()][-3:]
+    past = [line.strip() for line in previous_source.splitlines() if line.strip()][-DIALOGUE_TURNS:]
     if past:
         prompt += "【背景信息】\n前面的对话：\n" + "\n".join("- " + line for line in past) + "\n\n"
         prompt += "请结合背景信息将以下文本翻译为韩语，不要翻译背景信息。"
@@ -2346,7 +2348,12 @@ def polite_endings(result):
     result = re.sub(r"(?<=[었았했겠있없였됐])어" + end, "어요", result)
     result = re.sub(r"(?<=[하보])자(?=[.!](?:\s|$))", "죠", result)
     result = re.sub(r"(?<=[할갈볼줄릴])게" + end, "게요", result)
-    return re.sub(r"(?:그리고 |그럼 )?당신은요\?", "어떠세요?", result)
+    return re.sub(r"(?:그리고 ?|그럼 )?(?:당신|您)은요\?", "어떠세요?", result)
+
+
+def foreign_script(source, result):
+    """Chinese or Japanese characters that the English sentence did not contain."""
+    return any(char not in source for char in re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", result))
 
 
 def context_leak(source, result):
@@ -2864,7 +2871,7 @@ class HyMT2Backend:
             method="POST"
         )
         try:
-            with urlrequest.urlopen(request, timeout=5 if prompt_profile == "review" else 35) as response:
+            with urlrequest.urlopen(request, timeout=5 if prompt_profile == "review" else 12 if previous_source else 35) as response:
                 answer = json.loads(response.read(1_000_000))
             translated = answer["choices"][0]["message"]["content"].strip()
             if not translated:
@@ -2926,10 +2933,18 @@ class HyMT2Backend:
         reply = polite_reply(text, previous_source)
         if reply and not term_hints(text, terms):
             return checked_translation(text, reply, terms)
-        raw = self.translate(text, source_lang, domain=domain, previous_source=previous_source)
-        if previous_source and (context_leak(text, raw) or output_risk(text, raw)):
-            raw = self.translate(text, source_lang, domain=domain)
-        result = uncertainty_fix(text, polish_korean(text, polite_endings(raw)))
+        try:
+            raw = self.translate(text, source_lang, domain=domain, previous_source=previous_source)
+        except (RuntimeError, TimeoutError, OSError):
+            if not previous_source:
+                raise
+            raw = ""  # Try once more with the sentence alone.
+        raw = polite_endings(raw)
+        if previous_source and (context_leak(text, raw) or output_risk(text, raw) or foreign_script(text, raw)):
+            raw = polite_endings(self.translate(text, source_lang, domain=domain))
+        if foreign_script(text, raw):
+            raw = self.translate(text, source_lang, domain=domain, prompt_profile="review")
+        result = uncertainty_fix(text, polish_korean(text, raw))
         check = quality_check(text, result, terms)
         risk = output_risk(text, result)
         priority = risk or any(speech_defects(text)) or set(check["issues"]) & {"부정 표현","결제 시점","숫자·주소·날짜","단위","번역 누락"}
@@ -2944,7 +2959,7 @@ class HyMT2Backend:
                 past = set(protected_names(context)) - set(protected_names(text))
                 if not any(name in candidate and name not in result for name in past):
                     candidate = uncertainty_fix(text, polish_korean(text, polite_endings(candidate)))
-                    if not output_risk(text,candidate):
+                    if not output_risk(text,candidate) and not foreign_script(text,candidate):
                         result = candidate if risk else choose_translation(text, result, candidate, terms)
             except Exception:
                 pass  # Optional review must never stop the meeting.
