@@ -86,6 +86,23 @@ DIALOGUES["fragments"] = [
     ("B", "Just let me know if anything changes."),
     ("A", "Will do. Thanks for being so understanding."),
 ]
+# Written after the request was chosen, so nothing was tuned on it.
+DIALOGUES["heldout"] = [
+    ("A", "Hi Daniel, thanks for making time. Can everyone hear me?"),
+    ("B", "Loud and clear."),
+    ("A", "So where are we with the budget?"),
+    ("B", "We're about ten percent over, mostly because of the new servers."),
+    ("A", "Is that something we can bring down?"),
+    ("B", "Not this quarter. But I can move some of it to next year if you're okay with that."),
+    ("A", "I'd have to run it by finance first."),
+    ("B", "Of course. When do you think you'll hear back?"),
+    ("A", "Hopefully by Wednesday. I'll drop you a line as soon as I know."),
+    ("B", "Perfect. And what about the hiring freeze?"),
+    ("A", "It's still in place, I'm afraid."),
+    ("B", "That's going to be tough. We're already short two people."),
+    ("A", "I hear you. Let me see if I can pull some strings."),
+    ("B", "I'd really appreciate that."),
+]
 SCENE = "A live conversation between two adults who are polite to each other. Speaker A and Speaker B take turns."
 STYLE = "natural spoken Korean, polite 존댓말"
 
@@ -202,51 +219,19 @@ def main():
             print(f"{variant:10}|{took:6.2f}s|{speaker}|{text}|{result!r}", flush=True)
             return result
 
-        def chat(messages):
-            payload = {"messages": messages, "temperature": 0, "max_tokens": 220, "stream": False}
-            req = request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(payload).encode(),
-                                  {"Content-Type": "application/json"})
-            with request.urlopen(req, timeout=400) as response:
-                return json.loads(response.read())["choices"][0]["message"]["content"].strip()
-
-        zh_style = "自然流畅的韩语口语，全程使用礼貌的敬语（존댓말，-습니다/-세요），不使用“당신”和半语"
-
-        def zh(text, past):
-            background = "【背景信息】\n前面的对话：\n" + "\n".join("- " + p[0] for p in past[-3:]) + "\n\n" if past else ""
-            joined = "请结合背景信息将以下文本翻译为韩语，不要翻译背景信息。" if past else "请将以下文本翻译为韩语。"
-            return (background + joined + "只需要输出翻译后的结果，不要额外解释。\n"
-                    f"注意翻译的风格要严格符合【{zh_style}】\n\n" + ("【待翻译文本】\n" if past else "") + text)
-
-        def en(text):
-            return ("Please translate the following text into Korean. Note that the translation style must strictly "
-                    f"conform to [{SHORT_STYLE}]. Output only the translation:\n\n{text}")
-
-        seed = [("Thanks for waiting. Shall we get started?", "기다려 주셔서 감사합니다. 시작할까요?"),
-                ("I'm not sure about that. Could you check it for me?", "그건 잘 모르겠습니다. 확인해 주시겠어요?")]
-
-        def turns_of(build, past, text):
-            messages = []
-            for source, target in (seed + past)[-4:]:
-                messages += [{"role": "user", "content": build(source)}, {"role": "assistant", "content": target}]
-            return messages + [{"role": "user", "content": build(text)}]
-
-        kinds = {
-            "zh_style": lambda text, past: chat([{"role": "user", "content": zh(text, [])}]),
-            "zh_ctx": lambda text, past: chat([{"role": "user", "content": zh(text, past)}]),
-            "chat_min": lambda text, past: chat(turns_of(minimal, past, text)),
-            "chat_style": lambda text, past: chat(turns_of(en, past, text)),
-            "chat_zh": lambda text, past: chat(turns_of(lambda s: zh(s, []), past, text)),
-        }
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("old_pipeline", "/tmp/old/streaming_pipeline.py")
+        old_app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old_app)
+        old = old_app.HyMT2Backend("/tmp/none", model_version=backend.model_version)
+        old.process, old.port = server, port
         for name, turns in DIALOGUES.items():
-            if name in ("interview", "fragments"):
+            for label, engine in (("v0133", old), ("v0134", backend)):
                 previous = ""
                 for who, text in turns:
-                    record("app", name, who, text, lambda: backend.translate_final(text, "en", previous_source=previous))
+                    record(label, name, who, text, lambda: engine.translate_final(
+                        text, "en", can_review=lambda: True, previous_source=previous))
                     previous = app.context_tail(previous, text)
-            for kind, call in kinds.items():
-                past = []
-                for who, text in turns:
-                    past.append((text, record(kind, name, who, text, lambda: call(text, past))))
         out["server_memory_mb"] = round(psutil.Process(server.pid).memory_info().rss / 1048576)
         for variant in dict.fromkeys(r["variant"] for r in out["rows"]):
             times = [r["seconds"] for r in out["rows"] if r["variant"] == variant]

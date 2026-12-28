@@ -6,6 +6,7 @@ on:
     branches: ["claude/project-thread-55wjfk"]
     paths:
       - "benchmarks/context_experiment.py"
+      - "streaming_pipeline.py"
       - ".github/workflows/context-experiment.yml"
 
 permissions:
@@ -35,6 +36,9 @@ jobs:
           server=$(find /tmp/llama -type f -name llama-server -print -quit)
           echo "SERVER=$server" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$(dirname "$server")" >> "$GITHUB_ENV"
+      - run: |
+          git fetch -q --depth 1 origin main && mkdir -p /tmp/old
+          git show FETCH_HEAD:streaming_pipeline.py > /tmp/old/streaming_pipeline.py
       - run: python benchmarks/context_experiment.py --model "${{ matrix.model }}" --server "$SERVER"
       - uses: actions/upload-artifact@v4
         if: always()

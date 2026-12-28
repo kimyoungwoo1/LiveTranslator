@@ -2294,6 +2294,66 @@ def meeting_prompt(text, mode, terms):
     return style + constraints + "\n" + hints
 
 
+_DIALOGUE_STYLES = {
+    "비즈니스": "自然流畅的韩语商务口语，句尾统一使用礼貌的敬语（-습니다/-습니까/-세요），不使用半语和“당신”",
+    "기술 회의": "自然流畅的韩语技术会议口语，句尾统一使用礼貌的敬语（-습니다/-습니까/-세요），"
+                 "产品名、协议、端口和IP保持原文，不使用半语和“당신”",
+    "일반 대화": "自然流畅的韩语日常口语，句尾统一使用礼貌的해요체，不使用半语和“당신”",
+}
+
+
+def _dialogue_terms(text, terms):
+    """Fixed renderings for words in the current sentence. The user's own come first."""
+    pairs = [line.split(" = ", 1) for line in term_hints(text, terms).splitlines() if " = " in line]
+    pairs += [[name, korean] for name, korean in name_renderings(text, terms).items() if name != korean]
+    if re.search(r"(?i)\binvoices?\b", text):
+        pairs.append(["invoice", "청구서"])
+    glossary = _hym_glossary_hint(text, "en")
+    if glossary:
+        pairs += [pair.split(" = ", 1) for pair in glossary.split(": ", 1)[1].removesuffix(". ").split("; ")]
+    chosen = {}
+    for source, korean in pairs:
+        # An uninflected verb makes a small model copy the dictionary form.
+        if not korean.endswith(("하다", "되다", "있다", "없다")):
+            chosen.setdefault(source.casefold(), (source, korean))
+    return list(chosen.values())[:6]
+
+
+def _build_dialogue_prompt(text, previous_source="", mode="비즈니스", terms=None):
+    """The model card's own short templates: terms, earlier turns, one style line.
+
+    Long English rule lists made the 1.8B models drop or invent sentences, and
+    without earlier turns they guessed who or what a short reply refers to. The
+    Chinese form of the template kept to the style most reliably in our tests.
+    https://github.com/Tencent-Hunyuan/Hy-MT3#hy-mt3-translation-task-instruction-examples-chinese-english-comparison
+    """
+    pairs = _dialogue_terms(text, terms or {})
+    prompt = ("参考下面的翻译：\n" + "".join(f"{a} 翻译成 {b}\n" for a, b in pairs) + "\n") if pairs else ""
+    past = [line.strip() for line in previous_source.splitlines() if line.strip()][-3:]
+    if past:
+        prompt += "【背景信息】\n前面的对话：\n" + "\n".join("- " + line for line in past) + "\n\n"
+        prompt += "请结合背景信息将以下文本翻译为韩语，不要翻译背景信息。"
+    else:
+        prompt += "请将以下文本翻译为韩语。"
+    prompt += ("只需要输出翻译后的结果，不要额外解释。\n注意翻译的风格要严格符合【"
+               + _DIALOGUE_STYLES.get(mode, _DIALOGUE_STYLES["비즈니스"]) + "】\n\n")
+    return prompt + ("【待翻译文本】\n" if past else "") + text[:5000]
+
+
+def polite_endings(result):
+    """Lift a stray casual ending into polite speech; nothing else changes."""
+    end = r"(?=[.?!…]|$)"
+    result = re.sub(r"(?<=[었았했겠있없였됐])어" + end, "어요", result)
+    result = re.sub(r"(?<=[하보])자(?=[.!](?:\s|$))", "죠", result)
+    result = re.sub(r"(?<=[할갈볼줄릴])게" + end, "게요", result)
+    return re.sub(r"(?:그리고 |그럼 )?당신은요\?", "어떠세요?", result)
+
+
+def context_leak(source, result):
+    """A caption much longer than its sentence also translated the earlier turns."""
+    return len(result) > len(source) * 1.1 + 18
+
+
 def polish_korean(source, result):
     # Only edit complete grammatical patterns, never arbitrary stems.
     result = re.sub(r"자금 사정이 어려움(이|을|은)", lambda m: "자금 문제" +
@@ -2389,6 +2449,9 @@ def _spelled_values(phrase):
     return values + [total + (current or 0)]
 
 
+_DAY_WORDS = {"이틀": "2", "사흘": "3", "나흘": "4", "닷새": "5", "엿새": "6", "열흘": "10"}
+
+
 def _expand_numbers(text):
     """Write scaled amounts and clock times one way in both languages."""
     text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
@@ -2464,6 +2527,10 @@ def _implied_facts(source):
     units |= {(str(value), "일") for word, value in _ORDINALS.items() if word in words}
     if "24/7" in source:
         units |= {("24", "시간"), ("7", "일")}
+    # 'Two days, maybe three' gives the second number the unit of the first.
+    for first, second in re.findall(r"\b(\d+) (?:[a-z]+)\b[^.?!\d]{0,12}?\b(?:or|maybe|perhaps|possibly|sometimes|even|not)"
+                                    r" (?:even |maybe )?(\d+)\b(?! ?(?:[%:/.]\d|second|minute|hour|day|week|month|year))", text, re.I):
+        units |= {(_plain_number(second), unit) for number, unit in units if number == _plain_number(first)}
     for hour in re.findall(r"\b(\d{1,2})(?::\d{2})?\s*p\.?m\b", text, re.I):
         if int(hour) < 12:
             values.add(str(int(hour) + 12))
@@ -2492,6 +2559,11 @@ def fact_issues(source, result):
         written = _expand_numbers(result)
         places = [re.search(r"(?<![\d.])" + re.escape(n) + r"(?![\d.])", written) for n in change.groups()]
         wrong = wrong or bool(all(places) and places[0].start() > places[1].start())
+    # '이틀' and '사흘' carry no digit, so 'two hours' -> '이틀' went unnoticed.
+    if re.search(r"(?i)\b(?:seconds?|minutes?|hours?|days?)\b", source) and any(
+            re.search(r"(?<![가-힣])" + word, result) and (number, "일") not in needed_units | allowed_units
+            for word, number in _DAY_WORDS.items()):
+        shown_units = shown_units | {("?", "일")}
     lost = {pair for pair in needed_units - shown_units if not written_out(pair[0])}
     return wrong, bool(lost or shown_units - needed_units - allowed_units)
 
@@ -2763,24 +2835,24 @@ class HyMT2Backend:
             self.stop()
             raise
 
-    def translate(self, text, source_lang, *, prompt_profile="style", domain="", previous_source=""):
+    def translate(self, text, source_lang, *, prompt_profile="", domain="", previous_source=""):
         if not text.strip():
             return ""
         if source_lang not in ("en", "ja"):
             raise RuntimeError("Hy-MT2는 영어 또는 일본어 원문만 번역하도록 설정돼 있습니다.")
         if not self.process or self.process.poll() is not None:
             raise RuntimeError("Hy-MT2 로컬 번역 서버가 종료되었습니다.")
-        if self.model_version == "Hy-MT3" and prompt_profile != "legacy":
+        prompt_profile = prompt_profile or ("dialogue" if source_lang == "en" else "style")
+        if prompt_profile == "dialogue":
+            prompt = _build_dialogue_prompt(text, previous_source, getattr(self, "mode", "비즈니스"),
+                                            getattr(self, "user_terms", {}))
+        elif self.model_version == "Hy-MT3" and prompt_profile != "legacy":
             prompt = _build_hym3_prompt(text, source_lang, prompt_profile, domain, previous_source)
         else:
             prompt = _build_hym_prompt(text, source_lang, "legacy" if prompt_profile == "review" else prompt_profile)
         if source_lang == "en" and prompt_profile in ("style", "review"):
             prompt = meeting_prompt(text, getattr(self, "mode", "비즈니스"),
                                     getattr(self, "user_terms", {})) + prompt
-        if source_lang=="en" and prompt_profile=="style" and previous_source:
-            subject = recent_subject(previous_source)
-            if subject:
-                prompt = f"Possible referent of it/that: {subject}. Use only if consistent. Do not add facts.\n" + prompt
         payload = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": 220, "stream": False,
@@ -2854,33 +2926,24 @@ class HyMT2Backend:
         reply = polite_reply(text, previous_source)
         if reply and not term_hints(text, terms):
             return checked_translation(text, reply, terms)
-        targeted = (previous_source and (previous_source.rstrip().endswith("?") or
-                     re.search(r"(?i)\b(?:order|delivery|invoice|reply|that|they|it)\b",text)))
-        use_context = ((final_pass or targeted) and previous_source and getattr(self,"model_version","")=="Hy-MT3")
-        if use_context:
-            try:
-                raw = self.translate(text, source_lang, domain=domain, prompt_profile="review",previous_source=previous_source)
-            except (RuntimeError, TimeoutError, OSError):
-                # Context review has a shorter timeout than the normal request.
-                raw = self.translate(text, source_lang, domain=domain)
-        elif previous_source and re.search(r"(?i)\b(it|that|this|them|they)\b",text) and recent_subject(previous_source):
-            raw = self.translate(text, source_lang, domain=domain, previous_source=previous_source)
-        else:
+        raw = self.translate(text, source_lang, domain=domain, previous_source=previous_source)
+        if previous_source and (context_leak(text, raw) or output_risk(text, raw)):
             raw = self.translate(text, source_lang, domain=domain)
-        result = uncertainty_fix(text, polish_korean(text, raw))
+        result = uncertainty_fix(text, polish_korean(text, polite_endings(raw)))
         check = quality_check(text, result, terms)
         risk = output_risk(text, result)
         priority = risk or any(speech_defects(text)) or set(check["issues"]) & {"부정 표현","결제 시점","숫자·주소·날짜","단위","번역 누락"}
         if (priority or check["score"] < 100) and len(text) <= 320 and (
                 can_review() or (priority and getattr(can_review, "urgent", lambda: False)())):
             try:
-                context = previous_source if re.search(
-                    r"\b(?:it|this|that|they|them|these|those|he|she|we|you|usually)\b", text, re.I) else ""
-                candidate = self.translate(text, source_lang, prompt_profile="review", domain=domain,
-                                           previous_source=context)
+                # A second opinion must differ: drop the earlier turns, or
+                # without any use the older, more explicit request.
+                context = previous_source
+                candidate = self.translate(text, source_lang, domain=domain,
+                                           prompt_profile="dialogue" if context else "review")
                 past = set(protected_names(context)) - set(protected_names(text))
                 if not any(name in candidate and name not in result for name in past):
-                    candidate = uncertainty_fix(text, polish_korean(text, candidate))
+                    candidate = uncertainty_fix(text, polish_korean(text, polite_endings(candidate)))
                     if not output_risk(text,candidate):
                         result = candidate if risk else choose_translation(text, result, candidate, terms)
             except Exception:
@@ -2897,7 +2960,9 @@ class HyMT2Backend:
         """Run an opt-in local A/B comparison on exactly the same source text."""
         results = []
         for source, language in samples:
-            profiles = ("previous", "basic", "style") if self.model_version == "Hy-MT3" else ("legacy", "style")
+            profiles = (("previous", "basic", "style") if self.model_version == "Hy-MT3" else ("legacy", "style"))
+            if language == "en":
+                profiles += ("dialogue",)
             for profile in profiles:
                 if stop_event is not None and stop_event.is_set():
                     return results
@@ -3784,6 +3849,22 @@ class TimedSentenceBuffer:
         return results
 
 
+_OPEN_ENDING = set("""and but or so because if when while that which who whose where the a an to of for from
+    with in on at by about into is are was were am be been have has had my your our their his its i we they
+    you he she it's i'm we're they're i'll we'll can could will would should may might must let's as than
+    until unless whether there's very really also""".split())
+
+
+def unfinished_thought(text):
+    """True when a pause fell inside a sentence, e.g. 'let me check with the'."""
+    text = text.strip()
+    if not text or has_korean(text) or text[-1] in ".!?\"”)]…":
+        return False
+    if text[-1] in ",-–—":
+        return True
+    return text.split()[-1].casefold().replace("’", "'") in _OPEN_ENDING
+
+
 def clean_decode(words, audio, offset):
     kept = []
     for word in words:
@@ -4495,7 +4576,15 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                     words = []
                 words = drop_phantom_you(words, timeline)
                 stable = timeline.accept(words, audio_start, audio_end, final=final_audio)
-                items = assembler.add_words(stable, final=final_audio, audio=audio, offset=audio_start)
+                if assembler.words and stable and has_korean(_timed_text(stable)):
+                    # A held English fragment never shares a caption with Korean.
+                    deliver_timed(assembler.add_words([], final=True), captured_at, 0)
+                # A short pause is not always the end of a sentence. Keep an open
+                # ending for one more window; the next words or silence release it.
+                hold = bool(final_audio and stable
+                            and unfinished_thought(_timed_text(assembler.words + stable)))
+                items = assembler.add_words(stable, final=final_audio and not hold,
+                                            audio=audio, offset=audio_start)
                 tail = _timed_text(assembler.words + timeline.pending)
                 if items or tail != last_tail:
                     if preview is not None:

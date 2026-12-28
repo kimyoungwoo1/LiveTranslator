@@ -78,10 +78,10 @@ class HyMT2Tests(unittest.TestCase):
     def test_hym3_profiles_keep_prior_utterances_out(self):
         source = "Please check the API endpoint."
         backend = self.mod.HyMT2Backend("unused", model_version="Hy-MT3")
-        with mock.patch.object(backend, "translate", side_effect=["A", "B", "C"]) as translate:
+        with mock.patch.object(backend, "translate", side_effect=["A", "B", "C", "D"]) as translate:
             results = backend.compare_translation_profiles([(source, "en")])
-        self.assertEqual([row["profile"] for row in results], ["previous", "basic", "style"])
-        self.assertEqual([call.args[0] for call in translate.call_args_list], [source]*3)
+        self.assertEqual([row["profile"] for row in results], ["previous", "basic", "style", "dialogue"])
+        self.assertEqual([call.args[0] for call in translate.call_args_list], [source]*4)
         prompt = self.mod._build_hym3_prompt(source, "en", domain="business")
         self.assertIn("Context: business or purchasing conversation.", prompt)
         self.assertIn("Reference the following translations:", prompt)
@@ -336,13 +336,14 @@ class HyMT2Tests(unittest.TestCase):
     def test_comparison_runs_same_source_with_both_profiles(self):
         backend = self.mod.HyMT2Backend("unused")
         source = "Could you check the logs?"
-        with mock.patch.object(backend, "translate", side_effect=["기존", "개선"]) as translate:
+        with mock.patch.object(backend, "translate", side_effect=["기존", "개선", "현재"]) as translate:
             results = backend.compare_translation_profiles([(source, "en")])
         self.assertEqual(translate.call_args_list, [
             mock.call(source, "en", prompt_profile="legacy"),
             mock.call(source, "en", prompt_profile="style"),
+            mock.call(source, "en", prompt_profile="dialogue"),
         ])
-        self.assertEqual([row["translation"] for row in results], ["기존", "개선"])
+        self.assertEqual([row["translation"] for row in results], ["기존", "개선", "현재"])
         self.assertTrue(all(row["seconds"] >= 0 for row in results))
 
     def test_translation_prompt_preserves_negation_without_past_speech(self):
@@ -361,9 +362,9 @@ class HyMT2Tests(unittest.TestCase):
             backend.translate(original, "en")
         prompt = json.loads(opened.call_args.args[0].data)["messages"][0]["content"]
         self.assertTrue(prompt.endswith(original))
-        self.assertIn("Preserve negation", prompt)
-        self.assertIn("Do not guess or add missing speech.", prompt)
-        self.assertIn("natural, polite Korean", prompt)
+        self.assertIn("Andrea 翻译成 안드레아", prompt)
+        self.assertIn("礼貌的敬语", prompt)
+        self.assertNotIn("背景信息", prompt)
         self.assertNotIn("PREVIOUS", prompt)
         self.assertNotIn("CURRENT (translate this only)", prompt)
 
@@ -657,7 +658,6 @@ class HyMT2Tests(unittest.TestCase):
             backend.translate(present, "en")
         self.assertEqual(len(prompts), 2)
         self.assertTrue(prompts[1].endswith(present))
-        self.assertIn("mutual benefit", prompts[1])
         self.assertNotIn(prior, prompts[1])
         self.assertNotIn("PREVIOUS (context only)", prompts[1])
 
