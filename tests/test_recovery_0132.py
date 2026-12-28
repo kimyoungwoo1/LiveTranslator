@@ -109,7 +109,7 @@ class FakeLoopback:
 
 
 class IdleLoopback(unittest.TestCase):
-    def run_session(self, stream, stop_after, **options):
+    def run_session(self, stream, stop_after, *, lines=("hello.",), originals=None, **options):
         import importlib.util
         try:
             import numpy  # noqa: F401
@@ -127,15 +127,19 @@ class IdleLoopback(unittest.TestCase):
             def transcribe(self, samples, language=None, word_timestamps=False, **kwargs):
                 heard.append(time.monotonic())
                 end = len(samples) / 16000
-                word = SimpleNamespace(word=" hello.", start=0.05, end=min(0.5, end), probability=0.95)
-                return iter([SimpleNamespace(text=" hello.", words=[word])]), SimpleNamespace(language="en")
+                line = lines[min(len(heard), len(lines)) - 1]
+                parts = line.split()
+                step = min(0.25, (end - 0.05) / len(parts))
+                words = [SimpleNamespace(word=" " + part, start=0.05 + i * step, end=0.05 + (i + 1) * step - 0.01,
+                                         probability=0.95) for i, part in enumerate(parts)]
+                return iter([SimpleNamespace(text=" " + line, words=words)]), SimpleNamespace(language="en")
 
         timer = threading.Timer(stop_after, stop.set)
         timer.start()
         with (mock.patch.object(pipeline, "resolve_capture_device", return_value={"name": "test"}),
               mock.patch.object(pipeline, "open_capture_stream", return_value=(stream, 16000, 1, 1600, 8))):
             pipeline.run_stream(("out", 0, True, "test"), 5, "en", Model(), lambda t, l: "안녕하세요.",
-                                statuses.append, lambda o: None, lambda o, t: results.append(t), stop,
+                                statuses.append, (originals if originals is not None else []).append, lambda o, t: results.append(t), stop,
                                 quality_mode=True, quality_priority=True, korean_passthrough=True, **options)
         return heard, statuses, results, time.monotonic() - stream.begin
 
@@ -159,6 +163,18 @@ class IdleLoopback(unittest.TestCase):
         self.assertLess(heard[0] - stream.begin, 3)
         self.assertEqual(results, ["안녕하세요."] * 2)
         self.assertFalse([s for s in statuses if "누락 감지" in s])
+
+    def test_a_short_pause_inside_a_sentence_does_not_split_it(self):
+        lines, originals = ("Let me check with the", "warehouse first."), []
+        heard, _, results, _ = self.run_session(self.stream(1.5, (2.1, 3.4)), 4.6, lines=lines, originals=originals)
+        self.assertEqual(len(heard), 2)
+        self.assertEqual([str(text) for text in originals], ["Let me check with the warehouse first."])
+        self.assertEqual(len(results), 1)
+
+    def test_an_open_sentence_is_shown_when_nothing_follows(self):
+        originals = []
+        self.run_session(self.stream(1.5), 4.0, lines=("Let me check with the",), originals=originals)
+        self.assertEqual([str(text) for text in originals], ["Let me check with the"])
 
 
 class ServerLifetime(unittest.TestCase):
