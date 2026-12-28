@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [hymt3-1.8b, gemma4-e4b]
+        model: [hymt2-1.8b, hymt3-1.8b]
     env:
       HF_HUB_DISABLE_TELEMETRY: "1"
     steps:
