@@ -33,7 +33,7 @@ class DialoguePrompt(unittest.TestCase):
         self.assertNotIn("청구서", prompt)
         self.assertIn("Junko 翻译成 준코\n", prompt)
         self.assertNotIn("翻译成", build("Is there anything later?", "Hi Junko."))
-        self.assertIn("해요체", build("Hello.", mode="일반 대화"))
+        self.assertIn("-어요/-세요", build("Hello.", mode="일반 대화"))
 
     def test_earlier_turns_are_sent_with_the_sentence(self):
         backend = self.backend("제가 맡겠습니다.")
@@ -60,7 +60,10 @@ class DialoguePrompt(unittest.TestCase):
         self.assertEqual(polite("무슨 일이 있었어?"), "무슨 일이 있었어요?")
         self.assertEqual(polite("그렇게 하자. 바로 할게."), "그렇게 하죠. 바로 할게요.")
         self.assertEqual(polite("저는 괜찮아요. 그리고 당신은요?"), "저는 괜찮아요. 어떠세요?")
-        for same in ("연락할게요.", "이름을 적자.", "문제가 있어서요.", "회의 참석자."):
+        self.assertEqual(polite("4일이야? 언제 온 거야?"), "4일인가요? 언제 온 건가요?")
+        self.assertEqual(polite("감사합니다입니다. 확인하겠습니다습니다. 알려주세요입니다."), "감사합니다. 확인하겠습니다. 알려주세요.")
+        self.assertEqual(polite("다시 연락드리다"), "다시 연락드리겠습니다")
+        for same in ("감사합니다.", "그것은 문제입니다.", "이야기합니다.", "연락할게요.", "이름을 적자.", "문제가 있어서요.", "회의 참석자."):
             self.assertEqual(polite(same), same)
 
     def test_shared_units_and_korean_day_words(self):

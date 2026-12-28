@@ -226,8 +226,10 @@ def main():
         old = old_app.HyMT2Backend("/tmp/none", model_version=backend.model_version)
         old.process, old.port = server, port
         for name, turns in DIALOGUES.items():
-            for label, engine in (("turns2", backend), ("turns3", backend)):
-                app.DIALOGUE_TURNS = int(label[-1])
+            for label, engine in (("final", backend), ("casual", backend)):
+                backend.mode = "일반 대화" if label == "casual" else "비즈니스"
+                if label == "casual" and name not in ("clinic", "heldout"):
+                    continue
                 previous = ""
                 for who, text in turns:
                     record(label, name, who, text, lambda: engine.translate_final(

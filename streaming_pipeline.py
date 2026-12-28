@@ -2297,10 +2297,11 @@ def meeting_prompt(text, mode, terms):
 
 DIALOGUE_TURNS = 3  # Earlier sentences sent with the current one.
 _DIALOGUE_STYLES = {
-    "비즈니스": "自然流畅的韩语商务口语，句尾统一使用礼貌的합니다체，不使用半语和“당신”",
-    "기술 회의": "自然流畅的韩语技术会议口语，句尾统一使用礼貌的합니다체，"
-                 "产品名、协议、端口和IP保持原文，不使用半语和“당신”",
-    "일반 대화": "自然流畅的韩语日常口语，句尾统一使用礼貌的해요체，不使用半语和“당신”",
+    # Naming only '합니다체' made Hy-MT2 append a second ending ('감사합니다입니다').
+    "비즈니스": "自然流畅的韩语口语，全程使用礼貌的敬语（존댓말，-습니다/-세요），不使用“당신”和半语",
+    "기술 회의": "自然流畅的韩语口语，全程使用礼貌的敬语（존댓말，-습니다/-세요），"
+                 "产品名、协议、端口和IP保持原文，不使用“당신”和半语",
+    "일반 대화": "自然流畅的韩语日常口语，全程使用礼貌的敬语（존댓말，-어요/-세요），不使用“당신”和半语",
 }
 
 
@@ -2345,6 +2346,10 @@ def _build_dialogue_prompt(text, previous_source="", mode="비즈니스", terms=
 def polite_endings(result):
     """Lift a stray casual ending into polite speech; nothing else changes."""
     end = r"(?=[.?!…]|$)"
+    result = re.sub(r"(니다|세요)(?: ?-?습니다|합니다|입니다)" + end, r"\1", result)
+    result = re.sub(r"(?<=드리)다" + end, "겠습니다", result)
+    result = re.sub(r"(?<=[가-힣])이야\?", "인가요?", result)
+    result = re.sub(r"(?<= )거야\?", "건가요?", re.sub(r"(?<= )거야" + r"(?=[.!…]|$)", "거예요", result))
     result = re.sub(r"(?<=[었았했겠있없였됐])어" + end, "어요", result)
     result = re.sub(r"(?<=[하보])자(?=[.!](?:\s|$))", "죠", result)
     result = re.sub(r"(?<=[할갈볼줄릴])게" + end, "게요", result)
