@@ -525,14 +525,35 @@ def term_hints(text, terms):
     return "Preferred terminology:\n" + "\n".join(matches) + "\n\n" if matches else ""
 
 
+# Given names that are also ordinary lowercase words in a meeting.
+_WORD_NAMES = set("""mark will grace hope rose bill april june may frank grant rich drew dawn faith
+    summer penny miles wade skip chip gene chase carol iris olive ruby pearl amber ivory chance
+    victor mason hunter cooper baker carter parker porter taylor""".split())
+
+
+def _name_key(name):
+    # The recognizer often swaps these letters: Junko/Junco, Erik/Eric.
+    return name.casefold().replace("k", "c")
+
+
 def normalize_names(text, known):
     first = introduction(text)
     if first:
         known.add(first.split()[0])
     # Require an introduction and a later direct address, never fuzzy-match IDs.
     for name in re.findall(r"\b(?:Hi|Hello|Dear|I'm|I am|This is|It's) ([A-Z][a-z]{3,})\b", text):
-        if len(known) < 32:
+        # A misheard greeting must not become a second accepted spelling.
+        if len(known) < 32 and _name_key(name) not in {_name_key(n) for n in known}:
             known.add(name)
+
+    # Restore names that the recognizer wrote in lowercase.
+    for name in known:
+        key = _name_key(name)
+        if (len(name) < 4 or name.casefold() in _WORD_NAMES
+                or sum(_name_key(other) == key for other in known) != 1):
+            continue
+        text = re.sub(r"(?<![\w.@/-])[a-z]{" + str(len(name)) + r"}(?![\w@/-]|\.\w)",
+                      lambda m: name if _name_key(m[0]) == key else m[0], text)
 
     # A repeated direct address at a decode seam may be a duplicate.
     repeated = re.search(r"\b([A-Z][a-z]{3,}), \1([.!])$", text)
@@ -541,7 +562,7 @@ def normalize_names(text, known):
 
     def address(match):
         word = match[1]
-        variants = [n for n in known if n.replace("k", "c") == word.replace("k", "c")]
+        variants = [n for n in known if _name_key(n) == _name_key(word)]
         return variants[0] if len(variants) == 1 else word
     if re.search(r"(?i)\b(?:thanks|thank you|promise|sorry|hello|hi|hold on|great|appreciate)\b",text):
         text = re.sub(r"(?<= )([A-Z][a-z]{3,})(?=[.!?]?$)",address,text)
@@ -565,6 +586,7 @@ def spoken_english(text):
 
 
 def sentence_case(text):
+    text = re.sub(r"(?<![\w.'’-])i(?=$|[\s,!?;'’])", "I", text)
     text = re.sub(r"(^|[.!?] +)(i|we|they|that|it|could|would|can|will|please|hold|exactly|thanks|everything|this|so|yes|no)\b",
                   lambda m:m[1]+m[2].capitalize(),text)
     if re.match(r"(?i)^(?:could|would|can|will) you\b",text) and text[-1:].isalpha():
@@ -594,6 +616,13 @@ def meeting_memory(groups):
 
 def meaning_units(text):
     """Bound the MT input at independent clause starts, never inside identifiers."""
+    # Small models merge or drop one side of 'I know ..., but we have ...'.
+    contrast = re.search(r"(?i),\s+(?=but (?:I|we|you|they|he|she|it|there)\b)", text)
+    if contrast:
+        before, after = text[:contrast.start()+1], text[contrast.end():]
+        if (len(before.split()) >= 5 and len(after.split()) >= 5
+                and not re.search(r"(?i)\bnot (?:only|just|because|that)\b|\b(?:if|when|unless)\b", before)):
+            return meaning_units(before) + meaning_units(after)
     if len(text.split()) < 16:
         return [text]
     cuts = [0]
@@ -789,6 +818,9 @@ def polite_reply(text, previous=""):
     return {"exactly": "맞습니다.", "absolutely": "물론입니다.",
             "no problem": "네, 괜찮습니다.", "thanks again": "다시 한번 감사합니다.",
             "that sounds good": "좋습니다.", "sounds good": "좋습니다.",
+            "goodbye": "안녕히 계세요.", "bye": "안녕히 계세요.", "bye bye": "안녕히 계세요.",
+            "good morning": "안녕하세요.", "good afternoon": "안녕하세요.", "good evening": "안녕하세요.",
+            "see you": "또 뵙겠습니다.", "see you later": "나중에 뵙겠습니다.", "see you soon": "곧 뵙겠습니다.",
             "it works both ways": "서로에게 도움이 되는 일이죠."}.get(key)
 
 
@@ -806,6 +838,13 @@ def split_dialogue_units(text):
     text = re.sub(r"(?i)\s+(?=that's (?:great|wonderful)[, ]+(?:\w+[, ]+)?i (?:appreciate|thank))",
                   "\n", text)
     text = re.sub(r"(?i)\band\s+(?=and we (?:appreciate|thank))", "\n", text)
+    # The recognizer can drop every full stop between thanks and its reply.
+    text = re.sub(r"(?i)(\bthat['’]s (?:great|good|wonderful|perfect)(?:,? [a-z]+)?)\s+(?=i (?:really )?appreciate\b)",
+                  r"\1. ", text)
+    text = re.sub(r"(?i)(\bi (?:really )?appreciate (?:your|the|all|it)\b[^.?!\n]{0,40}?)[.,]?\s+(?=and we (?:really )?appreciate\b)",
+                  r"\1.\n", text)
+    text = re.sub(r"(?i)(\bwe (?:really )?appreciate your business(?:,? [a-z]+)?)[.,]?\s+(?=it works both ways\b)",
+                  r"\1.\n", text)
     text = re.sub(r"(?i)(\bthat sounds good)\s+(?=hold on\b)", r"\1. ", text)
     if "\n" in text:
         return [unit for line in text.splitlines() for unit in split_dialogue_units(line)]
@@ -2772,6 +2811,8 @@ class HyMT2Backend:
         warnings = []
         # Preserve full sentences in a grouped final turn but isolate long independent clauses.
         units = list(meaning_units(spoken_english(text)))
+        if len(units) > 1:
+            units = [re.sub(r",$", ".", unit) for unit in units]
         for unit in units:
             value = self._translate_unit(unit, source_lang, domain, can_review,
                                          previous_source=history, final_pass=final_pass)
@@ -3071,7 +3112,7 @@ def _join_recognized_segments(segments, source_lang, quality_mode):
     # Whisper can produce a bare "you" over a pause. Only suppress it when
     # it is the entire low-confidence result, so real replies and continuations
     # with confidently recognized speech still reach the sentence buffer.
-    if quality_mode and source_lang == "en" and text == "you":
+    if quality_mode and source_lang == "en" and text.casefold().strip(" .!") == "you":
         segment = recognized[0]
         if (getattr(segment, "no_speech_prob", 0) >= 0.5
                 and getattr(segment, "avg_logprob", 0) <= -0.75):
@@ -3216,6 +3257,20 @@ def _timed_text(words):
 
 def _timed_confidence(words):
     return sum(w[3] for w in words) / max(1, len(words))
+
+
+def drop_phantom_you(words, timeline):
+    """Whisper often hears a bare 'You' in noise or silence.
+
+    Drop it only when it is the whole window and no speech came just before,
+    so 'thank | you' across two windows and a real 'You?' are both kept.
+    """
+    if len(words) != 1 or _timed_key(words[0]) != "you" or "?" in words[0][2]:
+        return words
+    recent = timeline.committed + timeline.pending
+    if recent and words[0][0] - max(w[1] for w in recent) <= 1.0:
+        return words
+    return []
 
 
 class TimedTranscript:
@@ -3921,6 +3976,7 @@ def replay_recognition(audio, model, seconds, *, timed, progress=lambda _: None,
                 retries += 1
                 last_retry = time.monotonic()
             approximate += coarse
+            words = drop_phantom_you(words, timeline)
             stable = timeline.accept(words, end-len(block)/16000, end, final=final or pause)
             raw_output.append(_timed_text(stable))
             output.extend(item[0] for item in assembler.add_words(stable, final=final or pause,
@@ -4437,6 +4493,7 @@ def run_stream(selected, interval_seconds, language, model, translate, emit_stat
                         and _timed_key(words[0]) == _timed_key(timeline.committed[-1])
                         and words[0][0] <= timeline.committed[-1][1]+.18):
                     words = []
+                words = drop_phantom_you(words, timeline)
                 stable = timeline.accept(words, audio_start, audio_end, final=final_audio)
                 items = assembler.add_words(stable, final=final_audio, audio=audio, offset=audio_start)
                 tail = _timed_text(assembler.words + timeline.pending)
